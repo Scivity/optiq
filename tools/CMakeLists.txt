@@ -10,6 +10,7 @@ llama_add_compile_flags()
 
 add_subdirectory(gguf-split)
 add_subdirectory(imatrix)
+add_subdirectory(llama-bench)
 add_subdirectory(perplexity)
 add_subdirectory(quantize)
 add_subdirectory(optiq)
