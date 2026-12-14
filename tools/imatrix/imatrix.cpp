@@ -6,13 +6,17 @@
 #include "imatrix-loader.h"
 #include "log.h"
 #include "speculative.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
 
 #include <chrono>
 #include <climits>
 #include <clocale>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -73,11 +77,11 @@ public:
     void save_imatrix_legacy(int32_t ncall = -1) const;
     void save_imatrix(int32_t n_chunk = -1) const;
     bool load_imatrix(const char * file_name);
-    const std::unordered_map<std::string, Stats> & get_mstats() const { return m_stats; }
+    const std::unordered_map<std::string, Stats> & get_mstats() const { flush_gpu(); return m_stats; }
     void set_n_layer_nextn(int32_t n_layer_nextn) { m_n_layer_nextn = n_layer_nextn; }
     int32_t get_n_layer_nextn() const { return m_n_layer_nextn; }
 private:
-    std::unordered_map<std::string, Stats>  m_stats;
+    mutable std::unordered_map<std::string, Stats>  m_stats;
     common_params                           m_params;
     std::mutex                              m_mutex;
     std::vector<std::string>                m_datasets;
@@ -86,6 +90,42 @@ private:
     int32_t                                 m_n_layer_nextn = 0;
     std::vector<char>                       m_src1_data;
     std::vector<char>                       m_ids; // the expert ids from ggml_mul_mat_id
+
+    // The sums of x^2 and of x per (expert, channel) are taken on the device that holds the input of the matmul, so the
+    // activations are not copied to the host. The device sums are added to m_stats (flush_gpu) before anything reads them.
+    // IMATRIX_CPU=1 takes the host path for every tensor.
+    struct gpu_acc {
+        ggml_context *        ctx     = nullptr;
+        ggml_backend_buffer_t buf     = nullptr;
+        ggml_backend_t        backend = nullptr;
+        ggml_tensor *         sq      = nullptr; // sum of x^2, [ne0, n_as]
+        ggml_tensor *         sx      = nullptr; // sum of x,   [ne0, n_as]
+        ggml_tensor *         cnt     = nullptr; // rows taken by each expert, [1, n_as]
+        int64_t               ne0     = 0;
+        int64_t               n_as    = 0;
+        bool                  dirty   = false;
+        bool                  failed  = false;
+    };
+    mutable std::unordered_map<std::string, gpu_acc>                m_gpu;
+    mutable std::unordered_map<ggml_backend_dev_t, ggml_backend_t>  m_gpu_backend;
+    mutable std::unordered_map<std::string, ggml_gallocr_t>         m_gpu_galloc; // one per graph shape, a graph is not reallocated when the shape alternates between tensors
+    // identity matrices [n, n]: the rows picked by the expert ids are the one-hot vectors of the experts
+    struct gpu_ident {
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_tensor *         t   = nullptr;
+    };
+    mutable std::map<std::pair<ggml_backend_t, int64_t>, gpu_ident> m_gpu_ident;
+    std::unordered_map<std::string, int64_t>                        m_gpu_tokens; // tokens seen per tensor on the device path
+    bool m_use_gpu = getenv("IMATRIX_CPU") == nullptr;
+    gpu_acc *     get_gpu_acc(const std::string & wname, const ggml_tensor * src1, int64_t n_as, ggml_backend_t & be);
+    ggml_tensor * get_gpu_ident(ggml_backend_t be, int64_t n);
+    // rows of src1 [ne0, n_rows] are added into the n_as groups given by the one-hot matrix [n_as, n_rows]
+    bool accumulate_gpu(const std::string & wname, const ggml_tensor * src1, int64_t n_rows, int64_t n_as,
+                        const std::vector<float> & onehot, bool with_act);
+    // the same for the routed input of MUL_MAT_ID; the one-hot matrix is made on the device from the expert ids
+    bool accumulate_gpu_moe(const std::string & wname, const ggml_tensor * src1, const ggml_tensor * ids, int64_t n_as, bool with_act);
+    void flush_gpu() const;
     int32_t e_chunk_size() const {
         return m_chunk_size > 0 ? m_chunk_size : m_params.n_ctx / m_params.n_parallel;
     }
@@ -557,6 +597,186 @@ static int32_t rows_to_chunks(int64_t n_rows, int32_t chunk_size) {
     return (int32_t) ((n_rows + chunk_size / 2) / chunk_size);
 }
 
+IMatrixCollector::gpu_acc * IMatrixCollector::get_gpu_acc(const std::string & wname, const ggml_tensor * src1, int64_t n_as,
+                                                          ggml_backend_t & be) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src1->buffer));
+    if (dev == nullptr) { return nullptr; }
+    ggml_backend_t & b = m_gpu_backend[dev];
+    if (b == nullptr) { b = ggml_backend_dev_init(dev, nullptr); }
+    if (b == nullptr) { return nullptr; }
+    be = b;
+
+    const int64_t ne0 = src1->ne[0];
+    auto & a = m_gpu[wname];
+    if (a.failed) { return nullptr; }
+    if (a.sq == nullptr) {
+        ggml_init_params ip = { 3*ggml_tensor_overhead() + 1024, nullptr, true };
+        a.ctx = ggml_init(ip);
+        a.sq  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, ne0, n_as);
+        a.sx  = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, ne0, n_as);
+        a.cnt = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 1, n_as);
+        a.buf = ggml_backend_alloc_ctx_tensors(a.ctx, be);
+        if (a.buf == nullptr) {
+            ggml_free(a.ctx);
+            a = gpu_acc();
+            a.failed = true;
+            return nullptr;
+        }
+        ggml_backend_buffer_clear(a.buf, 0);
+        a.backend = be;
+        a.ne0     = ne0;
+        a.n_as    = n_as;
+    }
+    if (a.backend != be || a.ne0 != ne0 || a.n_as != n_as) { return nullptr; }
+    return &a;
+}
+
+ggml_tensor * IMatrixCollector::get_gpu_ident(ggml_backend_t be, int64_t n) {
+    auto & id = m_gpu_ident[{be, n}];
+    if (id.t == nullptr) {
+        ggml_init_params ip = { ggml_tensor_overhead() + 1024, nullptr, true };
+        id.ctx = ggml_init(ip);
+        id.t   = ggml_new_tensor_2d(id.ctx, GGML_TYPE_F32, n, n);
+        id.buf = ggml_backend_alloc_ctx_tensors(id.ctx, be);
+        if (id.buf == nullptr) {
+            ggml_free(id.ctx);
+            id = gpu_ident();
+            return nullptr;
+        }
+        std::vector<float> eye((size_t) (n*n), 0.0f);
+        for (int64_t i = 0; i < n; ++i) { eye[(size_t) (i*n + i)] = 1.0f; }
+        ggml_backend_tensor_set(id.t, eye.data(), 0, ggml_nbytes(id.t));
+    }
+    return id.t;
+}
+
+bool IMatrixCollector::accumulate_gpu_moe(const std::string & wname, const ggml_tensor * src1, const ggml_tensor * ids,
+                                          int64_t n_as, bool with_act) {
+    const int64_t ne0      = src1->ne[0];
+    const int64_t n_ids    = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+
+    // the ids are read where they are: they have to be on the device of src1
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1) { return false; }
+    if (ggml_backend_buffer_is_host(ids->buffer)) { return false; }
+    if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ids->buffer)) !=
+        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src1->buffer))) { return false; }
+
+    ggml_backend_t be = nullptr;
+    gpu_acc * ap = get_gpu_acc(wname, src1, n_as, be);
+    if (ap == nullptr) { return false; }
+    gpu_acc & a = *ap;
+
+    ggml_tensor * ident = get_gpu_ident(be, n_as);
+    if (ident == nullptr) { return false; }
+
+    ggml_gallocr_t & galloc = m_gpu_galloc["m " + std::to_string((uintptr_t) be) + " " + std::to_string(ne0) + " " +
+                                           std::to_string(n_ids) + " " + std::to_string(n_tokens) + " " +
+                                           std::to_string(src1->ne[1]) + " " + std::to_string(n_as) + " " + std::to_string(with_act)];
+    if (galloc == nullptr) { galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be)); }
+
+    ggml_init_params gp = { 32*ggml_tensor_overhead() + ggml_graph_overhead() + 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+
+    // x: the rows of the input, one per (expert slot, token) or one per token when every slot reads the same row
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, src1->ne[1] * n_tokens);
+    ggml_backend_tensor_alloc(src1->buffer, x, src1->data);
+
+    // the ids as they are, with their own stride
+    ggml_tensor * i = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tokens);
+    i->nb[1] = ids->nb[1];
+    ggml_backend_tensor_alloc(ids->buffer, i, ids->data);
+
+    // one-hot [n_as, n_ids * n_tokens], the column of (slot, token) is at slot + n_ids * token; the slots of a token
+    // are summed when they all read the same row of x
+    ggml_tensor * flat = ggml_reshape_1d(ctx, ggml_cont(ctx, i), n_ids * n_tokens);
+    ggml_tensor * oh   = ggml_get_rows(ctx, ident, flat);
+    ggml_tensor * b    = src1->ne[1] == n_ids
+        ? oh
+        : ggml_reshape_2d(ctx, ggml_sum_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, oh, n_as, n_ids, n_tokens), 1, 0, 2, 3))), n_as, n_tokens);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, ggml_add_inplace(ctx, a.sq, ggml_out_prod(ctx, ggml_sqr(ctx, x), b)));
+    if (with_act) {
+        ggml_build_forward_expand(gf, ggml_add_inplace(ctx, a.sx, ggml_out_prod(ctx, x, b)));
+    }
+    ggml_build_forward_expand(gf, ggml_add_inplace(ctx, a.cnt, ggml_sum_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, b)))));
+
+    bool ok = ggml_gallocr_alloc_graph(galloc, gf);
+    if (ok) { ok = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS; }
+    ggml_free(ctx);
+    if (ok) { a.dirty = true; }
+    return ok;
+}
+
+bool IMatrixCollector::accumulate_gpu(const std::string & wname, const ggml_tensor * src1, int64_t n_rows, int64_t n_as,
+                                      const std::vector<float> & onehot, bool with_act) {
+    const int64_t ne0 = src1->ne[0];
+
+    // a tensor name that is used with another shape (MUL_MAT and MUL_MAT_ID) goes through the host
+    ggml_backend_t be = nullptr;
+    gpu_acc * ap = get_gpu_acc(wname, src1, n_as, be);
+    if (ap == nullptr) { return false; }
+    gpu_acc & a = *ap;
+
+    ggml_gallocr_t & galloc = m_gpu_galloc["d " + std::to_string((uintptr_t) be) + " " + std::to_string(ne0) + " " +
+                                           std::to_string(n_rows) + " " + std::to_string(with_act)];
+    if (galloc == nullptr) { galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be)); }
+
+    // x is the input of the matmul where it already is, b the one-hot matrix, the sums are added in place
+    ggml_init_params gp = { 16*ggml_tensor_overhead() + ggml_graph_overhead() + 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, n_rows);
+    ggml_backend_tensor_alloc(src1->buffer, x, src1->data);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_as, n_rows);
+    ggml_set_input(b);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, ggml_add_inplace(ctx, a.sq, ggml_out_prod(ctx, ggml_sqr(ctx, x), b)));
+    if (with_act) {
+        ggml_build_forward_expand(gf, ggml_add_inplace(ctx, a.sx, ggml_out_prod(ctx, x, b)));
+    }
+
+    bool ok = ggml_gallocr_alloc_graph(galloc, gf);
+    if (ok) {
+        ggml_backend_tensor_set(b, onehot.data(), 0, ggml_nbytes(b));
+        ok = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+    }
+    ggml_free(ctx);
+    if (ok) { a.dirty = true; }
+    return ok;
+}
+
+void IMatrixCollector::flush_gpu() const {
+    for (auto & kv : m_gpu) {
+        gpu_acc & a = kv.second;
+        if (!a.dirty) { continue; }
+
+        auto & e = m_stats[kv.first];
+        const size_t n = (size_t) (a.ne0 * a.n_as);
+        GGML_ASSERT(e.values.size() == n);
+
+        std::vector<float> tmp(n);
+        ggml_backend_tensor_get(a.sq, tmp.data(), 0, n*sizeof(float));
+        for (size_t i = 0; i < n; ++i) { e.values[i] += tmp[i]; }
+        if (!e.activations.empty()) {
+            ggml_backend_tensor_get(a.sx, tmp.data(), 0, n*sizeof(float));
+            for (size_t i = 0; i < n; ++i) { e.activations[i] += tmp[i]; }
+        }
+        std::vector<float> cnt((size_t) a.n_as);
+        ggml_backend_tensor_get(a.cnt, cnt.data(), 0, cnt.size()*sizeof(float));
+        if (e.counts.size() == cnt.size()) {
+            for (size_t i = 0; i < cnt.size(); ++i) { e.counts[i] += (int64_t) llroundf(cnt[i]); }
+        }
+        if (!all_finite(e.values.data(), e.values.size())) {
+            LOG_ERR("%s: non-finite values detected in %s\n", __func__, kv.first.c_str());
+            exit(1);
+        }
+        ggml_backend_buffer_clear(a.buf, 0);
+        a.dirty = false;
+    }
+}
+
 bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * user_data) {
     GGML_UNUSED(user_data);
 
@@ -582,16 +802,20 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // copy the data from the GPU memory if needed
+    // the sums are taken on the device when the input of the matmul is there; the host path copies it
     const bool is_host = ggml_backend_buffer_is_host(src1->buffer);
+    const bool on_gpu  = m_use_gpu && !is_host && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1);
 
-    if (!is_host) {
-        const size_t src1_nbytes = ggml_nbytes(src1);
-        m_src1_data.resize(src1_nbytes);
-        ggml_backend_tensor_get(src1, m_src1_data.data(), 0, src1_nbytes);
-    }
-
-    const char * data = is_host ? (const char *) src1->data : m_src1_data.data();
+    bool copied = is_host;
+    auto host_data = [&]() -> const char * {
+        if (!copied) {
+            const size_t src1_nbytes = ggml_nbytes(src1);
+            m_src1_data.resize(src1_nbytes);
+            ggml_backend_tensor_get(src1, m_src1_data.data(), 0, src1_nbytes);
+            copied = true;
+        }
+        return is_host ? (const char *) src1->data : m_src1_data.data();
+    };
     GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
@@ -615,8 +839,15 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             GGML_ASSERT(false);
         }
 
-        m_ids.resize(ggml_nbytes(ids));
-        ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
+        // copied only for the host path
+        bool ids_copied = false;
+        auto host_ids = [&]() {
+            if (!ids_copied) {
+                m_ids.resize(ggml_nbytes(ids));
+                ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
+                ids_copied = true;
+            }
+        };
 
         auto & e = m_stats[wname];
 
@@ -643,19 +874,28 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         const int64_t n_tokens = src1->ne[2];
         const bool has_act = !e.activations.empty();
 
+        // on the device: the one-hot matrix of the experts is made there from the ids, nothing is copied to the host
+        bool done = false;
+        if (on_gpu && src1->ne[3] == 1 && (src1->ne[1] == 1 || src1->ne[1] == n_ids)) {
+            done = accumulate_gpu_moe(wname, src1, ids, n_as, has_act);
+        }
+        if (!done) { host_ids(); }
+
         // single pass over the routing ids
         std::vector<uint8_t> touched(n_as, 0);
-        for (int64_t idx = 0; idx < n_ids; ++idx) {
+        for (int64_t idx = 0; idx < n_ids && !done; ++idx) {
             for (int64_t row = 0; row < n_tokens; ++row) {
                 const int32_t ex = *(const int32_t *) (m_ids.data() + row * ids->nb[1] + idx * ids->nb[0]);
                 GGML_ASSERT(ex >= 0 && ex < n_as);  // sanity check
-                const int64_t i11 = idx % src1->ne[1];
-                const float * x = (const float *) (data + i11 * src1->nb[1] + row * src1->nb[2]);
-                float * acc = e.values.data() + ex * ne0;
-                float * act = has_act ? e.activations.data() + ex * ne0 : nullptr; // legacy imatrix tensors do not have activation sums
 
                 e.counts[ex]++;
                 touched[ex] = 1;
+
+                const int64_t i11 = idx % src1->ne[1];
+                const float * x = (const float *) (host_data() + i11 * src1->nb[1] + row * src1->nb[2]);
+                float * acc = e.values.data() + ex * ne0;
+                float * act = has_act ? e.activations.data() + ex * ne0 : nullptr; // legacy imatrix tensors do not have activation sums
+
                 for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
                 if (act) {
                     for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
@@ -671,7 +911,22 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             }
         }
 
-        for (int64_t ex = 0; ex < n_as; ++ex) {
+        if (done) {
+            // the counts of the experts are on the device until the next flush, the chunk is counted from the tokens
+            m_gpu_tokens[wname] += n_tokens;
+            const int32_t n_chunk = rows_to_chunks(m_gpu_tokens[wname], chunk_size);
+            if (n_chunk > m_last_chunk) {
+                const int32_t chunk_step = n_chunk - m_last_chunk;
+                m_last_chunk = n_chunk;
+                if ((m_last_chunk % m_params.n_out_freq) / chunk_step == 0) {
+                    save_imatrix();
+                }
+                if (m_params.n_save_freq > 0 && (m_last_chunk % m_params.n_save_freq) / chunk_step == 0) {
+                    save_imatrix(m_last_chunk);
+                }
+            }
+        }
+        for (int64_t ex = 0; ex < n_as && !done; ++ex) {
             const int32_t n_chunk = rows_to_chunks(e.counts[ex], chunk_size);
             if (n_chunk > m_last_chunk) {
                 const int32_t chunk_step = n_chunk - m_last_chunk;
@@ -717,14 +972,19 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
         const int64_t ne0 = src1->ne[0];
         const bool has_act = !e.activations.empty();
-        for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
+        bool done = false;
+        if (on_gpu && n_mat == 1) {
+            const int64_t n_rows = ggml_nrows(src1);
+            done = accumulate_gpu(wname, src1, n_rows, 1, std::vector<float>((size_t) n_rows, 1.0f), has_act);
+        }
+        for (int64_t i3 = 0; i3 < src1->ne[3] && !done; ++i3) {
             for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
                 // handle 3D+ tensors, but flatten 3D+ activations when model tensor is 2D
                 const int64_t mat_id = (i3 % src0->ne[3]) * src0->ne[2] + (i2 % src0->ne[2]);
                 float * acc = e.values.data() + mat_id * ne0;
                 float * act = has_act ? e.activations.data() + mat_id * ne0 : nullptr;
                 for (int64_t row = 0; row < src1->ne[1]; ++row) {
-                    const float * x = (const float *) (data + row * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3]);
+                    const float * x = (const float *) (host_data() + row * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3]);
                     for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
                     if (act) {
                         for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
@@ -759,6 +1019,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 }
 
 void IMatrixCollector::save_imatrix_legacy(int32_t ncall) const {
+    flush_gpu();
     auto fname = m_params.out_file;
 
     if (ncall > 0) {
@@ -864,6 +1125,7 @@ void IMatrixCollector::save_imatrix_legacy(int32_t ncall) const {
 }
 
 void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
+    flush_gpu();
     auto fname = m_params.out_file;
     int8_t use_legacy_format = m_params.imat_dat;
 
