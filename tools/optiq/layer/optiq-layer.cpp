@@ -1,5 +1,5 @@
 // OptiQ over layers in one process: the model is loaded once, the quantized residual stream is carried from layer to
-// layer, the inputs of every stage are captured in memory (nothing goes through files), several sequences are decoded
+// layer, the inputs of every stage use RAM or temporary file mappings, several sequences are decoded
 // in one batch, and the quantized tensors are swapped into the loaded model, so nothing is reloaded between stages and layers
 //
 // usage: optiq-layer -m shard1.gguf -f pansophia.txt -c 512 -ngl 99 --ol-model shard1 [--ol-model shard2 ...]
@@ -24,6 +24,8 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "optiq-stage.h"
+#include "optiq-progress.h"
+#include "optiq-capture.h"
 #include "../arch/arch.h"
 #include "../recipe/recipe-yaml.h"
 
@@ -42,16 +44,20 @@
 #include <vector>
 
 
+using optiq_streams = std::vector<optiq_buffer<float>>;
 struct capture {
-    int layer = 0;
+    int layer = 0, stage = 0;
     std::string prefix;
     optiq_dumps * D = nullptr;
     std::set<std::string> only;    // the weights of the stage (full tensor names)
     bool want_moe = false;
     bool want_out = false;
-    const std::vector<float> * inject = nullptr;
-    std::map<std::string, std::vector<float>> extra;      // the streams of the further injection nodes of the batch (optiq_blk<j>)
-    std::vector<float> out;
+    const optiq_owned_array<float> * inject = nullptr;
+    std::map<std::string, optiq_owned_array<float>> extra;      // the streams of the further injection nodes of the batch (optiq_blk<j>)
+    optiq_capture_queue * writer = nullptr;
+    optiq_streams * out = nullptr;
+    size_t out_first = 0, out_count = 0, out_tokens = 0;
+    bool out_seen = false;
     // how many times a dump was taken in this batch; a weight a graph uses `visits` times (the core layers of a looped model run
     // once per pass, with the same weights) is dumped on every use
     std::map<std::string, int> seen;
@@ -67,6 +73,7 @@ struct capture {
     std::set<std::string> want;
     size_t n_batches = 1;          // decodes of a capture, to reserve the dumps
     double t_dump = 0;             // seconds spent in the observer copying dumps (profile)
+    std::string error;
 };
 
 static capture C;
@@ -105,11 +112,19 @@ static void dump_node(const std::string & key, const ggml_tensor * a) {
         d = std::make_shared<optiq_dump>();
         d->C = a->ne[0];
         d->ne1 = a->ne[1];
-        d->X.reserve((size_t) ggml_nelements(a) * C.n_batches);
     }
-    const size_t old = d->X.size();
-    d->X.resize(old + (size_t) ggml_nelements(a));
-    ggml_backend_tensor_get(a, d->X.data() + old, 0, ggml_nbytes(a));
+    const size_t old = d->captured, elements = size_t(ggml_nelements(a));
+    if (elements > SIZE_MAX - old) throw std::length_error("capture append overflow");
+    const size_t visits = size_t(std::max(1, C.visits));
+    if (C.n_batches > SIZE_MAX / visits || elements > SIZE_MAX / (C.n_batches * visits)) throw std::length_error("capture reservation overflow");
+    const size_t reserve = elements * C.n_batches * visits;
+    d->captured += elements;
+    C.writer->snapshot(ggml_nbytes(a), [&](void * dst) { ggml_backend_tensor_get(a, dst, 0, ggml_nbytes(a)); },
+        [d, old, elements, reserve](const void * src) {
+            if (!old) d->X.reserve(reserve);
+            d->X.resize_uninitialized(old + elements);
+            optiq_parallel_copy(d->X.data() + old, src, elements * sizeof(float));
+        });
 }
 
 // the router's choice of every token of the batch, compact [tokens][n_used]
@@ -142,7 +157,7 @@ static bool node_of_layer(const char * name, const std::string & base) {
     return phys == C.layer;
 }
 
-static bool cb_eval(ggml_tensor * t, bool ask, void *) {
+static bool cb_eval_impl(ggml_tensor * t, bool ask) {
     if (!C.extra.empty() && !strncmp(t->name, "optiq_blk", 9)) {
         const auto it = C.extra.find(t->name);
         if (it != C.extra.end()) {
@@ -151,7 +166,8 @@ static bool cb_eval(ggml_tensor * t, bool ask, void *) {
             }
             if (ggml_nbytes(t) != it->second.size() * sizeof(float)) {
                 LOG_ERR("the kept stream has %zu floats, the node %s of the graph %zu\n", it->second.size(), t->name, (size_t) ggml_nelements(t));
-                exit(1);
+                C.error = "invalid kept layer state";
+                return false;
             }
             ggml_backend_tensor_set(t, it->second.data(), 0, ggml_nbytes(t));
             return true;
@@ -164,7 +180,8 @@ static bool cb_eval(ggml_tensor * t, bool ask, void *) {
         if (C.inject) {
             if (ggml_nbytes(t) != C.inject->size() * sizeof(float)) {
                 LOG_ERR("the carried stream has %zu floats, the node %s of the graph %zu\n", C.inject->size(), t->name, (size_t) ggml_nelements(t));
-                exit(1);
+                C.error = "invalid carried layer state";
+                return false;
             }
             ggml_backend_tensor_set(t, C.inject->data(), 0, ggml_nbytes(t));
         }
@@ -176,8 +193,23 @@ static bool cb_eval(ggml_tensor * t, bool ask, void *) {
             return true;
         }
         if (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) {
-            C.out.resize(ggml_nelements(t));
-            ggml_backend_tensor_get(t, C.out.data(), 0, ggml_nbytes(t));
+            const size_t elements = size_t(ggml_nelements(t));
+            if (!C.out || !C.out_count || elements % (C.out_count * C.out_tokens)) {
+                C.error = "invalid carried layer output shape"; return false;
+            }
+            auto * out = C.out;
+            const size_t first = C.out_first, count = C.out_count, per_seq = elements / count;
+            C.writer->snapshot(ggml_nbytes(t), [&](void * dst) { ggml_backend_tensor_get(t, dst, 0, ggml_nbytes(t)); },
+                [out, first, count, per_seq](const void * src) {
+                    std::vector<optiq_copy_region> regions;
+                    for (size_t k = 0; k < count; ++k) {
+                        auto & state = (*out)[first + k];
+                        state.resize_uninitialized(per_seq);
+                        regions.push_back({state.data(), static_cast<const float *>(src) + k * per_seq, per_seq * sizeof(float)});
+                    }
+                    optiq_copies().copy(regions);
+                });
+            C.out_seen = true;
         }
         return true;
     }
@@ -230,6 +262,12 @@ static bool cb_eval(ggml_tensor * t, bool ask, void *) {
     return !stage_done();
 }
 
+static bool cb_eval(ggml_tensor * t, bool ask, void *) {
+    try { return cb_eval_impl(t, ask); }
+    catch (const std::exception & e) { C.error = e.what(); return false; }
+    catch (...) { C.error = "capture callback failed"; return false; }
+}
+
 // true when the rows of the tensor had to be padded (the graph of the loaded context has to be built again)
 static bool set_quant(ggml_tensor * t, ggml_type type, const std::vector<uint8_t> & q) {
     const int64_t ne0_before = t->ne[0];
@@ -272,13 +310,13 @@ static void save_dumps(const optiq_dumps & D, const std::string & dir) {
     }
 }
 
-int main(int argc, char ** argv) {
+static int main_impl(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
 
     int from = 0, to = -1, n_seqs = 0, n_chunks = 100, seed = 1, device = -1, par = 4;   // device -1: all devices
     bool quantize = true;
-    std::string dir = "/dev/shm/ol", out = "rows", qtype_name = "q4_K", recipe_path;
+    std::string dir = "/dev/shm/ol", out = "rows", qtype_name = "q4_K", recipe_path, load_rows;
     std::vector<char *> args;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -293,6 +331,7 @@ int main(int argc, char ** argv) {
         else if (a == "--ol-recipe" && i + 1 < argc) recipe_path = argv[++i];
         else if (a == "--ol-dir" && i + 1 < argc) dir = argv[++i];
         else if (a == "--ol-out" && i + 1 < argc) out = argv[++i];
+        else if (a == "--ol-load-rows" && i + 1 < argc) load_rows = argv[++i];
         else if (a == "--ol-model" && i + 1 < argc) g_models.push_back(argv[++i]);
         else if (a == "--ol-no-quant") quantize = false;
         else args.push_back(argv[i]);
@@ -369,9 +408,9 @@ int main(int argc, char ** argv) {
     setenv("QS_START", "0", 1);
     setenv("QS_STOP", "-1", 1);
     llama_backend_init();
-    auto init = common_init_from_params(params);
+    auto init = common_init_from_params(params, true);
     llama_model * model = init->model();
-    if (!model || !init->context()) {
+    if (!model) {
         LOG_ERR("failed to init\n");
         return 1;
     }
@@ -412,7 +451,7 @@ int main(int argc, char ** argv) {
             chunks.push_back(std::move(c));
         }
         if (!params.prompt.empty() && n_chunks > 0) {
-            const std::vector<llama_token> tokens = common_tokenize(init->context(), params.prompt, false, true);
+            const std::vector<llama_token> tokens = common_tokenize(vocab, params.prompt, false, true);
             const int nc = std::min(n_chunks, (int) (tokens.size() / per));
             for (int c = 0; c < nc; ++c) {
                 chunks.emplace_back(tokens.begin() + (size_t) c * per, tokens.begin() + (size_t) (c + 1) * per);
@@ -452,12 +491,67 @@ int main(int argc, char ** argv) {
     }
     optiq_set_present(&have);
     std::filesystem::create_directories(out);
+    if (!load_rows.empty()) {
+        if (from <= 0) throw std::runtime_error("--ol-load-rows requires --ol-from > 0");
+        std::set<std::string> loaded;
+        for (int L = 0; L < from; ++L) for (const auto & stage : A->stages) for (const auto & base : stage.weights) {
+            const std::string name = "blk." + std::to_string(L) + "." + base + ".weight";
+            const auto it = tmap.find(name);
+            if (it == tmap.end() || !optiq_wanted(name) || !loaded.insert(name).second) continue;
+            auto * tensor = it->second;
+            const ggml_type type = ggml_type(optiq_type_of(name));
+            const int64_t width = (tensor->ne[0] + ggml_blck_size(type) - 1) / ggml_blck_size(type) * ggml_blck_size(type);
+            const size_t bytes = ggml_row_size(type, width) * size_t(ggml_nelements(tensor) / tensor->ne[0]);
+            const auto source = std::filesystem::path(load_rows) / (name + ".q");
+            if (std::filesystem::file_size(source) != bytes || bytes > ggml_nbytes(tensor))
+                throw std::runtime_error("invalid saved rows: " + source.string());
+            std::vector<uint8_t> rows(bytes);
+            std::ifstream f(source, std::ios::binary);
+            if (!f.read(reinterpret_cast<char *>(rows.data()), std::streamsize(bytes)))
+                throw std::runtime_error("cannot read saved rows: " + source.string());
+            set_quant(tensor, type, rows);
+            const auto destination = std::filesystem::path(out) / source.filename();
+            if (!std::filesystem::exists(destination) || !std::filesystem::equivalent(source, destination))
+                std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing);
+            done_tensors.push_back({name, ggml_type_name(type), "optiq"});
+        }
+        LOG_INF("loaded %zu saved tensors from layers 0..%d; carried state will be recomputed with those weights\n", loaded.size(), from - 1);
+    }
+    LOG_INF("CPU pipeline: %zu copy workers, 2 pinned capture slots, up to 2 prefetched inputs\n", optiq_copies().threads());
+    auto save_recipe = [&](int last) {
+        const std::string path = out + "/optiq.yaml", temporary = path + ".tmp";
+        std::map<std::string, recipe_entry> all;
+        int first = load_rows.empty() ? from : 0;
+        recipe old; std::string error;
+        if (recipe_read(path, old, error)) for (const auto & e : old.tensors) {
+            int L = -1;
+            if (sscanf(e.name.c_str(), "blk.%d.", &L) == 1 && L < from) { all[e.name] = e; first = std::min(first, L); }
+        }
+        for (const auto & e : done_tensors) all[e.name] = e;
+        try {
+            std::ofstream f(temporary);
+            f << "# Completed OptiQ layers; raw rows in <name>.q\nversion: 1\ndefault_type: " << ggml_type_name(qtype)
+              << "\nlayers: " << first << "-" << last << "\nsequences: " << n_seqs << "\nchunks: " << n_chunks
+              << "\nseq_len: " << seq_len << "\nseed: " << seed << "\ntensors:\n";
+            for (const auto & kv : all) f << "  - {name: " << kv.second.name << ", type: " << kv.second.type << ", method: " << kv.second.method << "}\n";
+            f.close();
+            if (!f) throw std::runtime_error("cannot write recipe checkpoint");
+            std::filesystem::rename(temporary, path);
+        } catch (...) {
+            std::error_code ec; std::filesystem::remove(temporary, ec); throw;
+        }
+    };
     C.n_batches = (chunks.size() + par - 1) / par;
 
     llama_context * ctx = nullptr;
+    struct context_cleanup {
+        llama_context * & ctx;
+        ~context_cleanup() { if (ctx) llama_free(ctx); }
+    } context_guard{ctx};
     auto new_ctx = [&](int start, int stop) {
         if (ctx) {
             llama_free(ctx);
+            ctx = nullptr;
         }
         setenv("QS_START", std::to_string(start).c_str(), 1);
         setenv("QS_STOP", std::to_string(stop).c_str(), 1);
@@ -465,19 +559,53 @@ int main(int argc, char ** argv) {
         ctx = llama_init_from_model(model, cp);
         if (!ctx) {
             LOG_ERR("failed to create a context\n");
-            exit(1);
+            throw std::runtime_error("failed to create layer context");
         }
     };
     // runs the whole sample set through the built layers, `par` sequences per decode; the stream entering them comes
     // from `in` (or the embeddings when null), the stream leaving layer `layer` is stored in `outs` when asked for
     const size_t seq_tokens = (size_t) (per + (add_bos ? 1 : 0));
-    using streams = std::vector<std::vector<float>>;
+    using streams = optiq_streams;
     auto run_all = [&](const streams * in, streams * outs, const std::map<std::string, const streams *> * extra = nullptr) {
         if (outs) {
             outs->assign(chunks.size(), {});
         }
         C.want_out = outs != nullptr;
-        std::vector<float> inject;
+        const std::string phase = "L" + std::to_string(C.layer) + "/S" + std::to_string(C.stage) + (outs ? " carry" : " capture");
+        optiq_progress progress(phase, int64_t((chunks.size() + par - 1) / par), true, "batches");
+        optiq_capture_queue writer;
+        C.writer = &writer; C.out = outs;
+        struct capture_reset {
+            ~capture_reset() { C.writer = nullptr; C.out = nullptr; C.inject = nullptr; C.extra.clear(); C.want_out = false; }
+        } capture_guard;
+        struct prepared_input {
+            optiq_owned_array<float> inject;
+            std::map<std::string, optiq_owned_array<float>> extra;
+        };
+        auto prepare = [&](size_t index) {
+            prepared_input result;
+            const size_t first = index * par, count = std::min<size_t>(par, chunks.size() - first);
+            std::vector<optiq_copy_region> regions;
+            auto gather = [&](const streams & source, optiq_owned_array<float> & target) {
+                size_t total = 0;
+                for (size_t k = 0; k < count; ++k) {
+                    if (source[first + k].size() > SIZE_MAX - total) throw std::length_error("carried stream size overflow");
+                    total += source[first + k].size();
+                }
+                target = optiq_owned_array<float>(total);
+                size_t offset = 0;
+                for (size_t k = 0; k < count; ++k) {
+                    const auto & state = source[first + k];
+                    if (!state.empty()) regions.push_back({target.data() + offset, state.data(), state.size() * sizeof(float)});
+                    offset += state.size();
+                }
+            };
+            if (in) gather(*in, result.inject);
+            if (extra) for (const auto & kv : *extra) gather(*kv.second, result.extra[kv.first]);
+            optiq_copies().copy(regions);
+            return result;
+        };
+        optiq_prefetch<prepared_input> prepared((chunks.size() + par - 1) / par, prepare, in || (extra && !extra->empty()));
         double t_build = 0, t_proc = 0;
         C.t_dump = 0;
         auto clk = [] { return std::chrono::steady_clock::now(); };
@@ -495,44 +623,29 @@ int main(int argc, char ** argv) {
                     batch.add(t, pos++, (llama_seq_id) k, true);
                 }
             }
-            inject.clear();
-            if (in) {
-                for (size_t k = 0; k < ns; ++k) {
-                    inject.insert(inject.end(), (*in)[c0 + k].begin(), (*in)[c0 + k].end());
-                }
-            }
-            C.inject = in ? &inject : nullptr;
-            C.extra.clear();
-            if (extra) {
-                for (const auto & kv : *extra) {
-                    std::vector<float> & v = C.extra[kv.first];
-                    for (size_t k = 0; k < ns; ++k) {
-                        v.insert(v.end(), (*kv.second)[c0 + k].begin(), (*kv.second)[c0 + k].end());
-                    }
-                }
-            }
+            auto input = prepared.next();
+            C.inject = in ? &input.inject : nullptr;
+            C.extra = std::move(input.extra);
+            C.out_first = c0; C.out_count = ns; C.out_tokens = seq_tokens; C.out_seen = false;
             C.seen.clear();
             C.by_ptr.clear();
-            C.out.clear();
+            C.error.clear();
             llama_memory_clear(llama_get_memory(ctx), true);
             const auto tb1 = clk();
-            llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());   // a stopped graph answers 2: the stage has what it needs
+            const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (!C.error.empty()) throw std::runtime_error(C.error);
+            if (rc != 0 && !(rc == 2 && !C.want_out && stage_done())) {
+                throw std::runtime_error("capture decode failed: " + std::to_string(rc));
+            }
             const auto tb2 = clk();
             t_build += sec(tb0, tb1); t_proc += sec(tb1, tb2);
             C.inject = nullptr;
             C.extra.clear();
-            if (outs) {
-                if (C.out.empty() || C.out.size() % (ns * seq_tokens) != 0) {
-                    LOG_ERR("batch at %zu produced no layer output of the expected size\n", c0);
-                    exit(1);
-                }
-                const size_t per_seq = C.out.size() / ns;
-                for (size_t k = 0; k < ns; ++k) {
-                    (*outs)[c0 + k].assign(C.out.begin() + k * per_seq, C.out.begin() + (k + 1) * per_seq);
-                }
-                C.out.clear();
-            }
+            if (outs && !C.out_seen) throw std::runtime_error("capture did not produce the layer output");
+            progress.advance();
         }
+        writer.drain();
+        progress.finish();
         C.want_out = false;
         if (getenv("OPTIQ_PROFILE")) LOG_INF("capture profile: batch build and cache clear %.2f s, llama_process %.2f s of which the observer copies %.2f s\n", t_build, t_proc, C.t_dump);
     };
@@ -575,16 +688,19 @@ int main(int argc, char ** argv) {
     }
     const int bs = (A->blocks && !loop_mode) ? (int) hp.attn_res_block_size : 0;   // attention residuals over blocks: the inputs of the block starts
     std::set<int> retain;
+    std::map<int, int> last_use;
     for (int L = from; L <= to; ++L) {
         if (first_for(L) < L) {
             retain.insert(first_for(L));
+            last_use[first_for(L)] = L;
         }
         for (int j = 1; bs > 0 && j * bs < L; ++j) {
             retain.insert(j * bs);
+            last_use[j * bs] = L;
         }
     }
-    std::map<int, std::vector<std::vector<float>>> kept;       // the streams entering the layers of `retain`
-    std::vector<std::vector<float>> stream_in, stream_out;
+    std::map<int, streams> kept;       // the streams entering the layers of `retain`
+    streams stream_in, stream_out;
     bool have_stream = false;
     for (int s : retain) {
         if (s < from && s > 0) {                                // before the first layer of the run: from the bf16 model
@@ -604,6 +720,16 @@ int main(int argc, char ** argv) {
     if (quantize) {
         optiq_prefetch_layer(from, (int) qtype);          // the weights of the layer and their plain quantization, in the background
     }
+    const auto run_start = std::chrono::steady_clock::now();
+    std::vector<double> stage_sum(A->stages.size(), 0);
+    std::vector<int> stage_count(A->stages.size(), 0);
+    double carry_sum = 0;
+    int carry_count = 0, stages_done = 0, stages_total = 0;
+    auto stage_exists = [&](int L, size_t si) {
+        for (const auto & w : A->stages[si].weights) if (tmap.count("blk." + std::to_string(L) + "." + w + ".weight")) return true;
+        return false;
+    };
+    for (int L = from; L <= to; ++L) for (size_t si = 0; si < A->stages.size(); ++si) stages_total += stage_exists(L, si);
     for (int L = from; L <= to; ++L) {
         const auto t_layer = std::chrono::steady_clock::now();
         if (quantize && L + 1 <= to) {
@@ -616,7 +742,7 @@ int main(int argc, char ** argv) {
         }
         C.visits = loop_mode && L >= loop_start && L < loop_end ? loop_count : 1;
         const int start = loop_mode ? 0 : first_for(L);
-        const std::vector<std::vector<float>> * enter = nullptr;   // the stream the graph of this layer starts from
+        const streams * enter = nullptr;   // the stream the graph of this layer starts from
         if (loop_mode) {
             enter = nullptr;
         } else if (start == L) {
@@ -642,6 +768,9 @@ int main(int argc, char ** argv) {
             if (present.empty()) {
                 continue;
             }
+            C.stage = stage;
+            optiq_progress stage_progress("L" + std::to_string(L) + "/S" + std::to_string(stage) + "/" + std::to_string(A->stages.size()) + " " + present.front(), 0, true, "steps",
+                                          stage_count[si] ? stage_sum[si] / stage_count[si] : 0);
             optiq_dumps D;
             C.D = &D;
             C.want.clear();
@@ -660,6 +789,7 @@ int main(int argc, char ** argv) {
             const auto t0 = std::chrono::steady_clock::now();
             run_all(enter, nullptr, &blocks_in);
             const auto t1 = std::chrono::steady_clock::now();
+            stage_progress.set(1); // capture complete; quantization follows
             C.only.clear();
             C.want.clear();
             C.want_moe = false;
@@ -669,6 +799,9 @@ int main(int argc, char ** argv) {
                 std::filesystem::create_directories(sdir);
                 save_dumps(D, sdir);
                 LOG_INF("layer %d stage %d: captured in %.1f s, dumps in %s\n", L, stage, std::chrono::duration<double>(t1 - t0).count(), sdir.c_str());
+                stage_sum[si] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                ++stage_count[si]; ++stages_done;
+                stage_progress.finish();
                 continue;
             }
             std::map<std::string, std::vector<uint8_t>> q;
@@ -677,6 +810,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             const auto t2 = std::chrono::steady_clock::now();
+            stage_progress.set(2); // search complete; install the quantized rows
             bool padded = false;
             for (const auto & w : present) {
                 const std::string name = C.prefix + w + ".weight";
@@ -693,38 +827,63 @@ int main(int argc, char ** argv) {
             LOG_INF("layer %d stage %d: capture %.1f s, quantize %.1f s\n", L, stage,
                     std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
             C.D = nullptr;
+            stage_sum[si] += std::chrono::duration<double>(t2 - t0).count();
+            ++stage_count[si]; ++stages_done;
+            stage_progress.finish();
+            double remaining = 0;
+            bool known = loop_mode || carry_count > 0;
+            for (int next = L + 1; next <= to; ++next) {
+                for (size_t k = 0; k < A->stages.size(); ++k) if (stage_exists(next, k)) {
+                    if (!stage_count[k]) known = false;
+                    else remaining += stage_sum[k] / stage_count[k];
+                }
+                if (!loop_mode && carry_count) remaining += carry_sum / carry_count;
+            }
+            for (size_t k = si + 1; k < A->stages.size(); ++k) if (stage_exists(L, k)) {
+                if (!stage_count[k]) known = false;
+                else remaining += stage_sum[k] / stage_count[k];
+            }
+            if (!loop_mode && carry_count) remaining += carry_sum / carry_count;
+            LOG_INF("progress overall: stages %d/%d, layer %d/%d, elapsed %s, ETA~ %s\n", stages_done, stages_total, L - from + 1, to - from + 1,
+                    optiq_duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count()).c_str(),
+                    known ? optiq_duration(remaining).c_str() : "learning (waiting for first complete layer)");
         }
         if (!loop_mode) {                                      // (a looped model runs from the embeddings every time)
+            C.stage = 0;
+            const auto carry_start = std::chrono::steady_clock::now();
             run_all(enter, &stream_out, &blocks_in);
+            carry_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - carry_start).count();
+            ++carry_count;
             stream_in = std::move(stream_out);
             have_stream = true;
         }
+        for (auto it = kept.begin(); it != kept.end();) {
+            if (last_use.at(it->first) <= L) it = kept.erase(it);
+            else ++it;
+        }
+        save_recipe(L);
         LOG_INF("layer %d done in %.1f s\n", L, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_layer).count());
-    }
-    // the recipe of the run, in the form llama-quantize reads (--recipe): the tensors OptiQ quantized with their types, merged
-    // with what an earlier run into the same directory wrote (the export takes the rows of all of them)
-    {
-        const std::string path = out + "/optiq.yaml";
-        recipe old;
-        std::string err;
-        std::map<std::string, recipe_entry> all;
-        int l0 = from, l1 = to;
-        if (recipe_read(path, old, err)) {
-            for (const recipe_entry & e : old.tensors) all[e.name] = e;
-            const auto it = old.meta.find("layers");
-            int a = 0, b = 0;
-            if (it != old.meta.end() && sscanf(it->second.c_str(), "%d-%d", &a, &b) == 2) { l0 = std::min(l0, a); l1 = std::max(l1, b); }
+        double layer_eta = 0; bool layer_eta_known = true;
+        for (int next = L + 1; next <= to; ++next) {
+            for (size_t k = 0; k < A->stages.size(); ++k) if (stage_exists(next, k)) {
+                if (!stage_count[k]) layer_eta_known = false;
+                else layer_eta += stage_sum[k] / stage_count[k];
+            }
+            if (!loop_mode && carry_count) layer_eta += carry_sum / carry_count;
         }
-        for (const recipe_entry & e : done_tensors) all[e.name] = e;
-        std::ofstream f(path);
-        f << "# OptiQ recipe: the tensors the search quantized, rows in <name>.q (llama-quantize --optiq-dir)\n"
-          << "version: 1\ndefault_type: " << ggml_type_name(qtype) << "\nlayers: " << l0 << "-" << l1 << "\n"
-          << "sequences: " << n_seqs << "\nchunks: " << n_chunks << "\nseq_len: " << seq_len << "\nseed: " << seed << "\ntensors:\n";
-        for (const auto & kv : all) {
-            f << "  - {name: " << kv.second.name << ", type: " << kv.second.type << ", method: " << kv.second.method << "}\n";
-        }
-        LOG_INF("recipe of the run: %s (%zu tensors)\n", path.c_str(), all.size());
+        LOG_INF("progress overall: layers %d/%d, stages %d/%d, ETA~ %s\n", L - from + 1, to - from + 1, stages_done, stages_total,
+                layer_eta_known ? optiq_duration(layer_eta).c_str() : "learning");
     }
-    llama_backend_free();
+    save_recipe(to);
+    LOG_INF("recipe of the run: %s/optiq.yaml\n", out.c_str());
     return 0;
+}
+
+int main(int argc, char ** argv) {
+    int result = 1;
+    try { result = main_impl(argc, argv); }
+    catch (const std::exception & e) { LOG_ERR("optiq-layer: %s\n", e.what()); }
+    catch (...) { LOG_ERR("optiq-layer: unknown failure\n"); }
+    llama_backend_free();
+    return result;
 }

@@ -14,6 +14,14 @@ if (GGML_CUDA)
     target_link_libraries(${TARGET} PRIVATE optiq-engine llama-common ggml ggml-base ${CMAKE_THREAD_LIBS_INIT})
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
+    add_executable(optiq-engine-test EXCLUDE_FROM_ALL ../tests/engine-streaming-test.cpp)
+    target_link_libraries(optiq-engine-test PRIVATE optiq-engine ggml ggml-base CUDA::cudart)
+    target_compile_features(optiq-engine-test PRIVATE cxx_std_17)
+
+    add_executable(optiq-capture-test EXCLUDE_FROM_ALL ../tests/capture-test.cpp)
+    target_link_libraries(optiq-capture-test PRIVATE CUDA::cudart Threads::Threads)
+    target_compile_features(optiq-capture-test PRIVATE cxx_std_17)
+
     set(TARGET optiq-layer)
     add_executable(${TARGET} ../layer/optiq-layer.cpp optiq-stage.cpp ../arch/registry.cpp)
     target_compile_definitions(${TARGET} PRIVATE OPTIQ_STAGE_NO_MAIN)
@@ -27,3 +35,11 @@ add_executable(optiq-fmt-test optiq-fmt-test.cpp)
 target_include_directories(optiq-fmt-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(optiq-fmt-test PRIVATE ggml ggml-base)
 target_compile_features(optiq-fmt-test PRIVATE cxx_std_17)
+
+add_executable(optiq-storage-test EXCLUDE_FROM_ALL ../tests/storage-test.cpp)
+target_compile_features(optiq-storage-test PRIVATE cxx_std_17)
+target_link_libraries(optiq-storage-test PRIVATE Threads::Threads)
+
+add_executable(optiq-copy-test EXCLUDE_FROM_ALL ../tests/copy-test.cpp)
+target_compile_features(optiq-copy-test PRIVATE cxx_std_17)
+target_link_libraries(optiq-copy-test PRIVATE Threads::Threads)

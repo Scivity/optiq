@@ -246,9 +246,10 @@ value: the relative difference is $`10^{-14}`$ in the runs below.
    which is scored at the MoE output as one [output group](#output-groups-the-moe-down-projection). The stages of each
    architecture are listed in [Architectures](#architectures); a layer skips the weights it does not have.
 4. **Capture.** Before each stage the layer is run over the whole sample set and the inputs of the stage's matmuls are
-   copied into RAM (nothing goes through files). The observer callback returns `false` as soon as the stage has what it
+   copied into bounded RAM storage or temporary file mappings. The observer callback returns `false` as soon as the stage has what it
    needs, ggml aborts the rest of the graph, and llama reports status 2; the "failed to compute graph" lines in the log
-   are this early stop, not errors. Weights fed by the same graph node (gate and up of an expert) share one dump.
+   are this early stop, not errors. Weights fed by the same graph node (gate and up of an expert) share one dump. The dumps
+   and the carried streams of a layer have to fit the RAM budget together ([Memory and transfers](#memory-and-transfers)).
 5. **Quantize and swap.** The engine returns raw ggml rows; they are written into the loaded model's tensors, and the
    next stage and layer see them. Rows are also written to `--ol-out/<tensor>.q`.
 6. The weights of the next layer (bf16 to float and the plain quantization, which does not depend on activations) are
@@ -344,10 +345,12 @@ Details that follow from the models:
   vector instead of 256 rows of $`G`$.
 - **Host.** Every worker thread has its own default stream (`--default-stream per-thread`), cuBLAS handle and cached
   device state; memory comes from the stream-ordered pool (`cudaMallocAsync`, no device-wide synchronisation on
-  free). Four workers per device keep both the CPU (starting points) and the GPU (descent) busy.
+  free). Four workers per device prepare starting points ahead of the admitted GPU search workspace.
   The gate and up tensors of one expert share one upload of $`A`$ and one Gram matrix.
-- **Stage 8** shards the rows of the group (`OPTIQ_SHARDS`), and the host side of each member (gather, imatrix start,
-  its error) runs six members ahead of the device.
+- **Stage 8** gives every GPU its share of the rows of the group (equal, or in proportion to the memory that fits; when it
+  does not fit, more shards run one after another), so the input rows of an expert cross the PCIe bus once per pass: two
+  passes build the group (its bf16 output, for the row sizes $`t_r`$, then the error of the starts) and two sweeps search.
+  The host side of a member (gather on all cores, imatrix start, its error) runs `OPTIQ_AHEAD` members ahead of the device.
 - **Gram matrices** are built with cuBLAS SGEMM in fp32 with the $`1/T_O`$ normalisation (shrunk as described next for slices with $`T < n`$); reductions that feed the
   saddle points use two-float compensated sums.
 - **Shrinkage of $`G`$ for slices that few tokens reach.** With $`T < n`$ tokens $`G`$ has rank at most $`T`$: $`\kappa_2`$ is blind to
@@ -356,6 +359,31 @@ Details that follow from the models:
   $`G_{\mathrm{eff}} = (1-\rho)\,G + \rho\,\mathrm{diag}(G)`$ with the Ledoit-Wolf intensity $`\rho`$ of the estimator of
   $`S = (c \circ A)^{\top}(c \circ A)/T`$ (the summed sampling variances of its off-diagonal entries over their squared
   size; $`\rho = 1`$ for one token), a closed form without tuned constants. Slices with $`T \ge n`$ keep the exact $`G`$.
+
+### Memory and transfers
+
+- **Budget.** The dumps of a stage and the carried streams live in RAM blocks counted against `OPTIQ_RAM_MB` (default 85% of
+  `MemAvailable` at the start); what does not fit goes to an unlinked scratch file mapping (`OPTIQ_OFFLOAD_DIR`, the space is
+  reserved up front, so a full disk is an error and not a later fault). A freed block of 256 MiB or more is kept for the next
+  buffer of about its size, so a stage does not page-fault 50 GiB again. A pooled block is unpinned and marked `MADV_FREE`: it
+  comes back with its pages when nobody wants the memory, and the kernel takes them for the page cache when somebody does (the
+  table of the PLE layer is read through it); it is given back to the system when a claim needs the room.
+- **Sizing.** A token costs 4 x channels bytes in the carried stream and as much in the dump of a stage: 32 KiB each at a
+  width of 8192 (the hyper-connection stages of `qwen4exp`). Both have to be resident for a layer to run at the speed of RAM,
+  which is about 1.1 M tokens on 110 GB. Beyond that the dump becomes a file mapping, which cannot be pinned and is read at
+  the speed of the disk (the first stage of a layer is then many times slower than with the dump in RAM).
+- **Capture.** The decoder copies a tensor into one of two pinned buffers and goes on; a writer thread moves it into the
+  dump through a pool of copy workers (`OPTIQ_COPY_THREADS`), and the carried stream of the next batch is prepared on another
+  thread while the GPU decodes. Only the decoder touches the llama context, and every accepted write is drained before the
+  stage is quantized.
+- **Transfers.** An activation matrix that does not fit the GPU next to the model is read in tiles through two slots (the
+  next tile is copied while the previous one is used). One of 4 GiB or more is registered with the driver once per block and
+  read in place by the DMA engine, at the rate of the PCIe link: no staging copy on the CPU, which both GPUs would share the
+  memory bandwidth of the host for. The Gram matrix, the gradients and the tail objective still run over
+  all tokens, and the error of a row keeps all of them.
+- **Device memory.** The stream-ordered pool keeps at most `OPTIQ_POOL_KEEP_MB` of what was freed; the transfer slots of a
+  thread live between calls (`cudaHostAlloc` and `cudaFree` synchronise the whole device); every temporary is released on
+  the error paths. The engine takes one search workspace per GPU at a time, from what the GPU has free at that moment.
 
 ## Performance
 
@@ -558,9 +586,20 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 |---|---|
 | `OPTIQ_DEVICES` | use at most this many GPUs |
 | `OPTIQ_WORKERS` | worker threads per device for experts (default 4) |
-| `OPTIQ_SHARDS` | row shards per device for stage 8 (default 2) |
+| `OPTIQ_SHARDS` | stage 8: at least this many row shards (default: one per device; more are made when the rows do not fit) |
+| `OPTIQ_AHEAD` | stage 8: members gathered on the CPU ahead of the device, per GPU (default 4; each holds the input rows of one expert, up to 1.5 GiB) |
+| `OPTIQ_RAM_MB` | RAM budget for dumps and carried streams (default 85% of `MemAvailable`; 0: everything in file mappings) |
+| `OPTIQ_OFFLOAD_DIR` | where the scratch files go (default: the temporary directory); needs the space of what does not fit the budget |
+| `OPTIQ_COPY_THREADS` | CPU copy workers (default: up to 8 from the CPU affinity; 0: serial copies) |
+| `OPTIQ_TILE_MB` | size of one of the two activation tiles (default 32 MiB) |
+| `OPTIQ_VRAM_MB` | cap on the engine workspace of one call (also limited by the free memory less 512 MiB) |
+| `OPTIQ_POOL_KEEP_MB` | what the device memory pool keeps after a free (default 1024) |
+| `OPTIQ_STREAM` | `1` forces tiled activation transfers, `0` the resident path; unset: automatic |
+| `OPTIQ_NO_PIN` | do not register big activation matrices with the driver (staging copy instead) |
+| `OPTIQ_HUGEPAGES` | 2 MiB pages for the big RAM blocks: faster first touch on an idle machine, but with the memory full of page cache every fault compacts it and the capture slows down badly, so it is off by default |
 | `OPTIQ_ROWS` | debug: only the first rows of non-expert tensors |
 | `OPTIQ_MAXMOVES` | cap on moves per row in one descent pass |
+| `OPTIQ_PROGRESS` | progress and ETA lines every 5 s (default on; 0: off) |
 | `OPTIQ_VERBOSE` | per-slice and per-pass engine log |
 | `OPTIQ_CHECK` | verify the output group against the engine's $`\kappa_2`$ |
 | `OPTIQ_PROFILE` | host-side phase times (capture, worker phases) |
@@ -569,6 +608,23 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_SHRINK` | `always` shrinks $`G`$ of every slice, `never` (any other value) never does; default: only when $`T < n`$ |
 | `OPTIQ_SWAP_DIR`, `OPTIQ_SWAP_TYPE` | `llama-perplexity` only: replace tensors by `<dir>/<tensor>.q` rows of this type |
 | `QS_START`, `QS_STOP` | graph layer range (qwen4exp), set by the tools |
+
+Residency of the activations, the batch of output rows and the shard layout follow from the free GPU memory at the time of the
+call; the log says which (`resident` or `double-buffered`, rows of D, input scans per evaluation, `pinned` or `cannot pin`).
+The progress lines name the stage and the phase (capture, CPU moments, kappa2 search); the ETA of a run is `learning` until the
+first layer has been timed, and then adds up the measured times of the stages.
+
+The tests of the storage and the engine are built on request (the CUDA ones need a GPU):
+
+```
+cmake --build build -j --target optiq-storage-test optiq-copy-test optiq-capture-test optiq-engine-test
+build/bin/optiq-storage-test; build/bin/optiq-storage-test disk; build/bin/optiq-storage-test pool
+build/bin/optiq-copy-test; build/bin/optiq-capture-test; build/bin/optiq-engine-test
+```
+
+A layer can be taken up again from rows already written: `--ol-from N --ol-load-rows rows` installs the rows of layers 0..N-1
+(all searched tensors must be there, the same model, recipe, sample and seed) and recomputes the carried stream through them; the recipe
+`<out>/optiq.yaml` is rewritten after every layer.
 
 **A quantized GGUF, like the vanilla one.** `llama-quantize` writes the file (also in shards, with `--keep-split`) and
 OptiQ supplies the rows of the tensors it searched; everything else goes through the vanilla rules, so every option of

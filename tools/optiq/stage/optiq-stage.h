@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "optiq-storage.h"
 
 struct optiq_arch;
 
@@ -12,9 +13,10 @@ struct optiq_arch;
 // router's choice of every token (rows of X are token major, slot minor when the input is per slot)
 struct optiq_dump {
     int64_t C = 0, ne1 = 0;
-    std::vector<float> X;
+    optiq_buffer<float> X;
     std::vector<int32_t> ids;
     int64_t nu = 0;
+    size_t captured = 0; // decoder-owned append position; X is writer-owned until capture drains
 };
 
 // the dumps of a stage by name: in memory (filled by the capture) or, for what is not there, read from files
