@@ -36,6 +36,9 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
+#include <memory>
+#include "optiq-cuda-memory.cuh"
+#include "optiq-progress.h"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "optiq-engine %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); return -1; } } while (0)
 #define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__, __LINE__, (int) s_); return -1; } } while (0)
@@ -58,23 +61,52 @@ static void pool_setup(int device) {
     if (device < 0 || device >= 16 || done[device]) return;
     cudaMemPool_t pool;
     if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) {
-        uint64_t thr = UINT64_MAX;                       // keep what was allocated, a free must not return it to the OS
-        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thr);
+        // what the pool keeps after a free. Unbounded, it held the high-water mark of the biggest call (and the cached A of
+        // every size seen) until the end of the stage, away from the group buffers and the model; the driver gives back
+        // what is above this at the next synchronization
+        const uint64_t thr = oq_env_mb("OPTIQ_POOL_KEEP_MB", size_t(1) << 30);
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, (void *) &thr);
     }
     done[device] = true;
 }
 
 template <class T>
 static cudaError_t dalloc(T ** p, size_t bytes) {
-    return cudaMallocAsync((void **) p, bytes ? bytes : 1, cudaStreamPerThread);
+    if (oq_current_allocations) {
+        const auto & scope = *oq_current_allocations;
+        if (scope.external > scope.limit || scope.allocated > scope.limit - scope.external ||
+            bytes > scope.limit - scope.external - scope.allocated) {
+            fprintf(stderr, "optiq-engine: workspace budget exceeded (request %zu MiB, live %zu MiB, limit %zu MiB)\n",
+                    bytes >> 20, (scope.allocated + scope.external) >> 20, scope.limit >> 20);
+            return cudaErrorMemoryAllocation;
+        }
+    }
+    const auto e = cudaMallocAsync((void **) p, bytes ? bytes : 1, cudaStreamPerThread);
+    if (e == cudaSuccess && oq_current_allocations) {
+        int dev = 0; cudaGetDevice(&dev);
+        try { oq_current_allocations->live.push_back({ *p, dev, bytes }); oq_current_allocations->allocated += bytes; }
+        catch (...) { cudaFreeAsync(*p, cudaStreamPerThread); *p = nullptr; return cudaErrorMemoryAllocation; }
+    }
+    return e;
 }
 
 static void dfree(void * p) {
-    if (p) cudaFreeAsync(p, cudaStreamPerThread);
+    if (p && cudaFreeAsync(p, cudaStreamPerThread) == cudaSuccess) {
+        for (auto * scope = oq_current_allocations; scope; scope = scope->previous) scope->forget(p);
+    }
 }
 
 static cublasHandle_t blas() {
-    thread_local cublasHandle_t h[16] = {};
+    struct handles {
+        cublasHandle_t h[16] = {};
+        ~handles() {
+            int original = 0; cudaGetDevice(&original);
+            for (int d = 0; d < 16; ++d) if (h[d]) { cudaSetDevice(d); cublasDestroy(h[d]); }
+            cudaSetDevice(original);
+        }
+    };
+    thread_local handles owner;
+    auto & h = owner.h;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) dev = 0;
@@ -373,12 +405,12 @@ __global__ void k_objective(const float * D, int64_t T, int64_t TO, const float 
 // s_+ > 0 and s_- < 0, and the tilted probability of token t is w_kt = exp(s_k D_t - K_k) / TO; the linearised change
 // of J along dD is sum_k pi_k (s_k sum_t w_kt dD_t + 1/2 s_k^2 sum_t w_kt dD_t^2), so W1_t = sum_k pi_k s_k w_kt,
 // W2_t = sum_k pi_k s_k^2 w_kt
-__global__ void k_tilt_weights(const float * D, int64_t T, int64_t TO, const robj * O, float * W1, float * W2) {
+__global__ void k_tilt_weights(const float * D, int64_t T, int64_t TO, const robj * O, float * W1, float * W2, int64_t stride, int64_t first) {
     const int ri = blockIdx.y;
     const robj o = O[ri];
     for (int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; t < T; t += (int64_t) gridDim.x * blockDim.x) {
         float a = 0, b = 0;
-        const float d = D[(size_t) ri * T + t];
+        const float d = D[(size_t) ri * stride + first + t];
         for (int k = 0; k < 2; ++k) {
             if (!(o.pi[k] > 0)) continue;
             const float w = __expf(o.s[k] * d - o.K[k]) / (float) TO;
@@ -1305,8 +1337,48 @@ static int gemm_D(const float * dA, int64_t T, int n, const float * dE, int64_t 
 
 static inline unsigned nblk(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
 
-// G (n x n, normalised by TO) of the T columns of B (n x T, column major: row-major T x n) shrunk to its diagonal
-static int shrink_gram(const float * dB, float * dG, int64_t T, int n, int64_t TO, bool verbose) {
+static int gemm_source(oq_activation_tiles * tiles, const float * dA, int64_t T, int n,
+                       const float * E, int64_t R, float * D, int64_t ldd) {
+    if (!tiles) return gemm_D(dA, T, n, E, R, D, ldd);
+    return tiles->each([&](const float * A, int64_t first, int64_t count) -> int {
+        const float one = 1, zero = 0;
+        CB(cublasSgemm(blas(), CUBLAS_OP_T, CUBLAS_OP_N, (int) count, (int) R, n,
+                      &one, A, n, E, n, &zero, D + first, (int) ldd));
+        return 0;
+    });
+}
+
+static size_t workspace_bytes(size_t reusable = 0) {
+    size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess) return 0;
+    int device = 0; cudaGetDevice(&device);
+    cudaMemPool_t pool;
+    uint64_t reserved = 0, used = 0;
+    if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess &&
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) == cudaSuccess &&
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess && reserved > used) {
+        free += size_t(reserved - used);
+    }
+    free = std::min(total, free + reusable);
+    const size_t reserve = size_t(512) << 20;
+    const size_t available = free > reserve ? free - reserve : free / 2;
+    return std::min(available, oq_env_mb("OPTIQ_VRAM_MB", available));
+}
+
+extern "C" int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows) {
+    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(device));
+    if (tokens <= 0 || rows <= 0 || cudaSetDevice(device) != cudaSuccess) return 0;
+    // One error group is resident while the members go through the engine, which needs room of its own (a quarter of the
+    // budget, at least 2 GiB, at most half): the rows of this device that fit next to it
+    const size_t avail = workspace_bytes();
+    const size_t reserve = std::min(avail / 2, std::max(avail / 4, size_t(2) << 30));
+    return std::min<int64_t>(rows, (avail - reserve) / (size_t(tokens) * sizeof(float)));
+}
+
+// The iterator yields c*A (or A without router weights), never a different sample set.
+// Both passes use the original global T/TO normalization.
+template<class Each>
+static int shrink_gram(float * dG, int64_t T, int n, int64_t TO, bool verbose, Each && each) {
     double rho = 1.0;
     if (T >= 2) {
         const double kscale = (double) TO / (double) T;
@@ -1318,11 +1390,15 @@ static int shrink_gram(const float * dB, float * dG, int64_t T, int n, int64_t T
         float * dY;
         DA(dY, (size_t) tc * n * 4);
         const float one = 1.0f, zero = 0.0f;
-        for (int64_t t0 = 0; t0 < T; t0 += tc) {
-            const int64_t c = std::min(tc, T - t0);
-            CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) c, n, &one, dG, n, dB + (size_t) t0 * n, n, &zero, dY, n));
-            k_lw_tok<<<(unsigned) c, 128>>>(dB + (size_t) t0 * n, dY, dG, n, kscale, dacc + 2);
-        }
+        if (each([&](const float * B, int64_t, int64_t count) -> int {
+            for (int64_t first = 0; first < count; first += tc) {
+                const int64_t c = std::min(tc, count - first);
+                const float * tile = B + size_t(first) * n;
+                CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) c, n, &one, dG, n, tile, n, &zero, dY, n));
+                k_lw_tok<<<(unsigned) c, 128>>>(tile, dY, dG, n, kscale, dacc + 2);
+            }
+            return 0;
+        })) return -1;
         double h[5];
         CK(cudaMemcpy(h, dacc, sizeof(h), cudaMemcpyDeviceToHost));
         dfree(dY); dfree(dacc);
@@ -1339,31 +1415,44 @@ static int shrink_gram(const float * dB, float * dG, int64_t T, int n, int64_t T
 }
 
 extern "C" int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, float * D, int device) {
-    CK(cudaSetDevice(device));
-    pool_setup(device);
-    float *dA, *dE, *dD, *dc = nullptr;
-    DA(dA, (size_t) T * n * 4); DA(dE, (size_t) R * n * 4); DA(dD, (size_t) R * T * 4);
-    CK(cudaMemcpy(dA, A, (size_t) T * n * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dE, E, (size_t) R * n * 4, cudaMemcpyHostToDevice));
-    if (gemm_D(dA, T, n, dE, R, dD, T)) return -1;
-    if (c) {
-        DA(dc, T * 4);
-        CK(cudaMemcpy(dc, c, T * 4, cudaMemcpyHostToDevice));
-        k_finish<<<nblk(R * T), 256>>>(dD, T, R, dc, nullptr, nullptr, 0, nullptr, 0);
-    }
-    CK(cudaMemcpy(D, dD, (size_t) R * T * 4, cudaMemcpyDeviceToHost));
-    dfree(dA); dfree(dE); dfree(dD); dfree(dc);
-    return 0;
+    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(device));
+    oq_cuda_allocations allocations;
+    if (!A || !E || !D || T <= 0 || T > INT_MAX || n <= 0 || R <= 0 || R > INT_MAX) return -2;
+    CK(cudaSetDevice(device)); pool_setup(device);
+    const size_t requested = oq_env_mb("OPTIQ_TILE_MB", size_t(32) << 20);
+    allocations.limit = workspace_bytes();
+    if (!requested || !allocations.limit) return -2;
+    const size_t tile_bytes = std::min(requested, std::max<size_t>(size_t(n) * 4, allocations.limit / 16));
+    allocations.external = 2 * std::min(tile_bytes, size_t(T) * n * 4);
+    oq_activation_tiles tiles;
+    CK(tiles.init(A, T, n, tile_bytes));
+    const int64_t TC = tiles.capacity();
+    const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, (size_t(32) << 20) / (size_t(TC) * 4)));
+    float *dE, *dD, *dc = nullptr;
+    DA(dE, size_t(R) * n * 4); DA(dD, size_t(RC) * TC * 4);
+    CK(cudaMemcpy(dE, E, size_t(R) * n * 4, cudaMemcpyHostToDevice));
+    if (c) { DA(dc, T * 4); CK(cudaMemcpy(dc, c, T * 4, cudaMemcpyHostToDevice)); }
+    return tiles.each([&](const float * a, int64_t first, int64_t count) -> int {
+        for (int64_t r0 = 0; r0 < R; r0 += RC) {
+            const int64_t rc = std::min(RC, R - r0);
+            if (gemm_D(a, count, n, dE + size_t(r0) * n, rc, dD, count)) return -1;
+            if (dc) k_finish<<<nblk(rc * count), 256>>>(dD, count, rc, dc + first, nullptr, nullptr, 0, nullptr, 0);
+            CK(cudaMemcpy2D(D + size_t(r0) * T + first, size_t(T) * 4, dD, size_t(count) * 4,
+                            size_t(count) * 4, rc, cudaMemcpyDeviceToHost));
+        }
+        return 0;
+    });
 }
 
 // ---------------------------------------------------------------- output group
 
 extern "C" optiq_group * optiq_group_create(int device, int64_t R, int64_t TA) {
+    if (R <= 0 || R > INT_MAX || TA <= 0 || TA > INT_MAX || size_t(R) > SIZE_MAX / (size_t(TA) * 4)) return nullptr;
     if (cudaSetDevice(device) != cudaSuccess) return nullptr;
     pool_setup(device);
     optiq_group * g = new optiq_group{ device, R, TA, nullptr };
     if (cudaMalloc((void **) &g->D, (size_t) R * TA * 4) != cudaSuccess) { delete g; return nullptr; }
-    cudaMemset(g->D, 0, (size_t) R * TA * 4);
+    if (cudaMemset(g->D, 0, (size_t) R * TA * 4) != cudaSuccess) { cudaFree(g->D); delete g; return nullptr; }
     return g;
 }
 
@@ -1377,24 +1466,37 @@ extern "C" void optiq_group_free(optiq_group * g) {
 
 extern "C" int optiq_group_add(optiq_group * g, const float * A, int64_t T, int n, const float * E, int64_t R, const float * c,
                                const int32_t * tok, float alpha) {
-    if (!g || R != g->R) return -2;
+    if (!g || !A || !E || R != g->R || T <= 0 || T > INT_MAX || n <= 0) return -2;
+    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(g->device));
+    oq_cuda_allocations allocations;
     CK(cudaSetDevice(g->device));
-    float *dA, *dE, *dD, *dc = nullptr;
-    int32_t * dtok = nullptr;
-    const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, (int64_t) (((size_t) 1 << 30) / ((size_t) T * 4))));
-    DA(dA, (size_t) T * n * 4); DA(dE, (size_t) R * n * 4); DA(dD, (size_t) RC * T * 4);
-    CK(cudaMemcpy(dA, A, (size_t) T * n * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dE, E, (size_t) R * n * 4, cudaMemcpyHostToDevice));
+    const size_t requested = oq_env_mb("OPTIQ_TILE_MB", size_t(32) << 20);
+    allocations.limit = workspace_bytes();
+    if (!requested || !allocations.limit) return -2;
+    const size_t tile_bytes = std::min(requested, std::max<size_t>(size_t(n) * 4, allocations.limit / 16));
+    allocations.external = 2 * std::min(tile_bytes, size_t(T) * n * 4);
+    oq_activation_tiles tiles;
+    CK(tiles.init(A, T, n, tile_bytes));
+    const int64_t TC = tiles.capacity();
+    const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, (size_t(32) << 20) / (size_t(TC) * 4)));
+    float *dE, *dD, *dc = nullptr;
+    int32_t * dtok;
+    DA(dE, size_t(R) * n * 4); DA(dD, size_t(RC) * TC * 4); DA(dtok, T * 4);
+    CK(cudaMemcpy(dE, E, size_t(R) * n * 4, cudaMemcpyHostToDevice));
     if (c) { DA(dc, T * 4); CK(cudaMemcpy(dc, c, T * 4, cudaMemcpyHostToDevice)); }
-    if (tok) { DA(dtok, T * 4); CK(cudaMemcpy(dtok, tok, T * 4, cudaMemcpyHostToDevice)); }
-    for (int64_t r0 = 0; r0 < R; r0 += RC) {
-        const int64_t rc = std::min(RC, R - r0);
-        if (gemm_D(dA, T, n, dE + (size_t) r0 * n, rc, dD, T)) return -1;
-        k_scatter_add<<<nblk(rc * T), 256>>>(g->D, g->TA, dtok, dD, T, rc, r0, dc, alpha);
-    }
+    std::vector<int32_t> identity;
+    if (!tok) { identity.resize(T); for (int64_t t = 0; t < T; ++t) identity[t] = int32_t(t); tok = identity.data(); }
+    CK(cudaMemcpy(dtok, tok, T * 4, cudaMemcpyHostToDevice));
+    if (tiles.each([&](const float * a, int64_t first, int64_t count) -> int {
+        for (int64_t r0 = 0; r0 < R; r0 += RC) {
+            const int64_t rc = std::min(RC, R - r0);
+            if (gemm_D(a, count, n, dE + size_t(r0) * n, rc, dD, count)) return -1;
+            k_scatter_add<<<nblk(rc * count), 256>>>(g->D, g->TA, dtok + first, dD, count, rc, r0, dc ? dc + first : nullptr, alpha);
+        }
+        return 0;
+    })) return -1;
     CK(cudaGetLastError());
     CK(cudaStreamSynchronize(cudaStreamPerThread));
-    dfree(dA); dfree(dE); dfree(dD); dfree(dc); dfree(dtok);
     return 0;
 }
 
@@ -1414,6 +1516,8 @@ __global__ void k_group_stats(const float * G, int64_t TA, double * sum2, float 
 
 extern "C" int optiq_group_row_stats(optiq_group * g, double * sum2, double * max_abs) {
     if (!g) return -2;
+    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(g->device));
+    oq_cuda_allocations allocations;
     CK(cudaSetDevice(g->device));
     double * ds;
     float * dm;
@@ -1437,6 +1541,7 @@ struct shared_a {
     int      n = 0;
     float *  dA = nullptr;
     float *  dG = nullptr;
+    bool streamed = false;
 };
 static thread_local shared_a g_sh;
 
@@ -1445,9 +1550,17 @@ extern "C" void optiq_engine_release(void) {
     dfree(g_sh.dA); dfree(g_sh.dG);
     cudaStreamSynchronize(cudaStreamPerThread);
     g_sh = shared_a();
+    oq_tiles_cached.release();
 }
 
 extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_report * rep) {
+    if (!sl || !blocks || !rep || !sl->A || !sl->x || sl->n <= 0 || sl->T <= 0 || sl->nrow <= 0 || sl->nrow > INT_MAX || sl->T > INT_MAX) return -2;
+    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(sl->device));
+    oq_cuda_allocations allocations;
+    struct shared_cleanup {
+        bool success = false;
+        ~shared_cleanup() { if (!success) optiq_engine_release(); }
+    } shared_guard;
     optiq_group * grp = sl->group;
     const int64_t R = sl->nrow, T = sl->T;
     const int64_t TO = grp ? grp->TA : T;
@@ -1461,72 +1574,123 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     pool_setup(sl->device);
     if (!blas()) return -1;
     const bool verbose = getenv("OPTIQ_VERBOSE") != nullptr;
+    const bool show_progress = T >= 100000;
+    const std::string progress_prefix = "GPU" + std::to_string(sl->device) + " ";
     auto clk = [] { return std::chrono::steady_clock::now(); };
     auto t_start = clk();
     auto since = [&](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(clk() - a).count(); };
     const size_t nel = (size_t) R * n;
     const float one = 1.0f, zero = 0.0f;
 
-    float *dX, *dE, *dD, *dt, *dc = nullptr, *dV = nullptr, *dA, *dG, *dAc = nullptr, *dAc_own = nullptr, *dA2 = nullptr, *dEg = nullptr;
+    const bool matching_cache = sl->share_id && !grp && g_sh.id == sl->share_id && g_sh.dev == sl->device && g_sh.T == T && g_sh.n == n && g_sh.dG;
+    if (!matching_cache && (g_sh.dA || g_sh.dG)) { optiq_engine_release(); CK(cudaSetDevice(sl->device)); }
+    const size_t cached_bytes = matching_cache ? size_t(n) * n * 4 + (g_sh.dA ? size_t(T) * n * 4 : 0) : 0;
+    const size_t budget = workspace_bytes(cached_bytes);
+    const size_t requested_tile = oq_env_mb("OPTIQ_TILE_MB", size_t(32) << 20);
+    if (!budget || !requested_tile) return -2;
+    const size_t tile_bytes = std::min(requested_tile, std::max<size_t>(size_t(n) * 4, budget / 16));
+    const char * mode = getenv("OPTIQ_STREAM");
+    if (mode && strcmp(mode, "0") && strcmp(mode, "1")) { fprintf(stderr, "OPTIQ_STREAM must be 0 or 1\n"); return -2; }
+    const size_t activation_bytes = size_t(T) * n * 4;
+    // Keep repeatedly-read inputs resident when A, A squared/scaled and a useful
+    // output tile fit. Otherwise stream. Never choose residency from tile size alone.
+    const bool streamed = mode ? std::strcmp(mode, "0") != 0 : activation_bytes > budget / 4;
+    allocations.limit = budget;
+    allocations.external = streamed ? 2 * std::min(tile_bytes, activation_bytes) : 0;
+    const size_t base_bytes = size_t(n) * n * 4 + nel * 64 +
+                              (streamed ? tile_bytes * 4 : activation_bytes * 2) +
+                              size_t(T) * 16 + size_t(TO) + (size_t(32) << 20);
+    if ((!mode || strcmp(mode, "0")) && (base_bytes > budget || size_t(T) * 4 > budget - base_bytes)) {
+        fprintf(stderr, "optiq-engine: workspace budget insufficient: %zu MiB free for %lld rows x %d and %lld tokens\n", budget >> 20, (long long) R, n, (long long) T);
+        return -1;
+    }
+    // a big A is read by the DMA engine in place: it is scanned many times, and the staging copy on the CPU was the slower half.
+    // Declared before the tiles: they drain their copies when they go, and only then may the range be unregistered
+    oq_pinned_range pinned;
+    oq_activation_tiles tiles;
+    const bool in_place = streamed && activation_bytes >= (size_t(4) << 30) && !getenv("OPTIQ_NO_PIN") && pinned.acquire(sl->A, activation_bytes);
+    if (streamed) CK(tiles.init(sl->A, T, n, tile_bytes, in_place));
+    const int64_t TC = streamed ? tiles.capacity() : T;
+    float *dX, *dE, *dD, *dt, *dc = nullptr, *dV = nullptr, *dA = nullptr, *dG = nullptr, *dAc_own = nullptr, *dA2 = nullptr, *dEg = nullptr;
     DA(dX, nel * 4); DA(dE, nel * 4); DA(dt, R * 4);
     CK(cudaMemcpy(dX, sl->x, nel * 4, cudaMemcpyHostToDevice));
     if (sl->t) CK(cudaMemcpy(dt, sl->t, R * 4, cudaMemcpyHostToDevice));
     else if (grp) return -2;
     if (sl->c) { DA(dc, T * 4); CK(cudaMemcpy(dc, sl->c, T * 4, cudaMemcpyHostToDevice)); }
 
-    // A and the Gram matrix of c o A normalised by the tokens of the whole output: kappa2 = e'Ge + 2v'e + const
     const bool keepA = !grp && sl->share_id != 0;
-    const bool reuseA = keepA && g_sh.id == sl->share_id && g_sh.dev == sl->device && g_sh.T == T && g_sh.n == n && g_sh.dA && g_sh.dG;
-    if (reuseA) {
-        dA = g_sh.dA; dG = g_sh.dG;
-    } else {
+    const bool reuseA = keepA && g_sh.id == sl->share_id && g_sh.dev == sl->device && g_sh.T == T && g_sh.n == n && g_sh.dG && g_sh.streamed == streamed;
+    if (reuseA) allocations.external += size_t(n) * n * 4 + (streamed ? 0 : size_t(T) * n * 4);
+    if (reuseA) { dA = g_sh.dA; dG = g_sh.dG; }
+    else {
         if (g_sh.dA || g_sh.dG) optiq_engine_release();
         CK(cudaSetDevice(sl->device));
-        DA(dA, (size_t) T * n * 4); DA(dG, (size_t) n * n * 4);
-        CK(cudaMemcpy(dA, sl->A, (size_t) T * n * 4, cudaMemcpyHostToDevice));
-        dAc = dA;
-        if (dc) {
-            DA(dAc_own, (size_t) T * n * 4);
-            k_scale_copy<<<nblk((int64_t) T * n), 256>>>(dAc_own, dA, T, n, dc);
-            dAc = dAc_own;
-        }
+        if (!streamed) { DA(dA, size_t(T) * n * 4); CK(cudaMemcpy(dA, sl->A, size_t(T) * n * 4, cudaMemcpyHostToDevice)); }
+        DA(dG, size_t(n) * n * 4);
+    }
+    auto each_A = [&](auto && f) -> int {
+        if (streamed) return tiles.each(f);
+        return f(dA, int64_t(0), T);
+    };
+    if (dc) DA(dAc_own, size_t(TC) * n * 4);
+    auto each_weighted_A = [&](auto && f) -> int {
+        return each_A([&](const float * a, int64_t first, int64_t count) -> int {
+            if (!dc) return f(a, first, count);
+            k_scale_copy<<<nblk(count * n), 256>>>(dAc_own, a, count, n, dc + first);
+            return f(dAc_own, first, count);
+        });
+    };
+    if (!reuseA) {
+        optiq_progress progress(progress_prefix + "Gram", T, show_progress, "tokens");
         const float a = 1.0f / (float) TO;
-        CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_T, n, n, (int) T, &a, dAc, n, dAc, n, &zero, dG, n));
-        // auto: only when the tokens cannot span the input space (T < n, G is singular); OPTIQ_SHRINK=always|never overrides
+        if (each_weighted_A([&](const float * A, int64_t first, int64_t count) -> int {
+            const float beta = first ? 1.0f : 0.0f;
+            CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_T, n, n, (int) count, &a, A, n, A, n, &beta, dG, n));
+            progress.advance(count);
+            return 0;
+        })) return -1;
         const char * shr = getenv("OPTIQ_SHRINK");
         const bool do_shrink = shr ? !strcmp(shr, "always") : T < n;
-        if (do_shrink && shrink_gram(dAc, dG, T, n, TO, verbose)) return -1;
-        if (keepA) { g_sh.id = sl->share_id; g_sh.dev = sl->device; g_sh.T = T; g_sh.n = n; g_sh.dA = dA; g_sh.dG = dG; }
+        if (do_shrink && shrink_gram(dG, T, n, TO, verbose, each_weighted_A)) return -1;
+        CK(cudaStreamSynchronize(cudaStreamPerThread));
+        progress.finish();
     }
-    // D buffer: chunks of rows over the slice tokens
-    const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, (int64_t) (((size_t) 2 << 30) / ((size_t) T * 4))));
-    DA(dD, (size_t) RC * T * 4);
-    if (!sl->t) {                         // t_r = sigma over the slice tokens of the bf16 output of the row
-        double * dS;
-        DA(dS, (size_t) R * 8);
+    // D retains every token so the existing global tail objective is unchanged.
+    // D covers all T tokens. The two tilted-weight buffers cover TC tokens.
+    // Derive row capacity from their combined cost; leave a quarter of the remaining
+    // budget for library workspaces and allocator granularity, not a fixed 256 MiB cap.
+    const size_t row_bytes = size_t(T) * 4 + size_t(TC) * 8;
+    const size_t output_budget = budget > base_bytes ? (budget - base_bytes) / 4 * 3 : 0;
+    const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, output_budget / row_bytes));
+    DA(dD, size_t(RC) * T * 4);
+    auto compute_D = [&](const float * E, int64_t rows, float * D, int64_t stride) {
+        return gemm_source(streamed ? &tiles : nullptr, dA, T, n, E, rows, D, stride);
+    };
+    if (verbose || show_progress || streamed) fprintf(stderr, "optiq-engine: %s A, tile %lld tokens, D rows %lld/%lld (%zu MiB), A scans/eval %lld, budget %zu MiB\n",
+        streamed ? "double-buffered" : "resident", (long long) TC, (long long) RC, (long long) R, (size_t(RC) * T * 4) >> 20,
+        (long long) (streamed ? (R + RC - 1) / RC : 0), budget >> 20);
+    if (!sl->t) {
+        optiq_progress progress(progress_prefix + "BF16 reference", R, show_progress, "rows");
+        double * dS; DA(dS, size_t(R) * 8);
         for (int64_t r0 = 0; r0 < R; r0 += RC) {
             const int64_t rc = std::min(RC, R - r0);
-            if (gemm_D(dA, T, n, dX + (size_t) r0 * n, rc, dD, T)) return -1;
+            if (compute_D(dX + size_t(r0) * n, rc, dD, T)) return -1;
             if (dc) k_finish<<<nblk(rc * T), 256>>>(dD, T, rc, dc, nullptr, nullptr, 0, nullptr, 0);
             k_row_sumsq<256><<<(unsigned) rc, 256>>>(dD, T, dS + r0);
+            progress.advance(rc);
         }
-        k_sigma<<<nblk(R), 256>>>(dS, dt, R, (double) T);
-        // t_r is the size of the bf16 output of the row; a row whose output is below what the format can resolve (its weights are
-        // below the smallest step of an fp16 scale, 2^-24) is wrong by its whole output in any representation. The floor is
-        // that smallest step applied to every input channel, root mean square over the tokens: no row counts as smaller
-        {
-            float * dl1;
-            DA(dl1, T * 4);
-            k_l1<<<nblk(T), 256>>>(dA, T, n, dc, dl1);
-            std::vector<float> l1((size_t) T);
-            CK(cudaMemcpy(l1.data(), dl1, (size_t) T * 4, cudaMemcpyDeviceToHost));
-            dfree(dl1);
-            double acc = 0;
-            for (float v : l1) acc += (double) v * v;
-            const float floor_t = (float) (ldexp(1.0, -24) * sqrt(acc / (double) T));
-            k_floor<<<nblk(R), 256>>>(dt, R, floor_t);
-        }
-        dfree(dS);
+        k_sigma<<<nblk(R), 256>>>(dS, dt, R, double(T));
+        float * dl1; DA(dl1, T * 4);
+        if (each_A([&](const float * a, int64_t first, int64_t count) -> int {
+            k_l1<<<nblk(count), 256>>>(a, count, n, dc ? dc + first : nullptr, dl1 + first);
+            return 0;
+        })) return -1;
+        std::vector<float> l1(size_t(T), 0.0f);
+        CK(cudaMemcpy(l1.data(), dl1, size_t(T) * 4, cudaMemcpyDeviceToHost));
+        double acc = 0; for (float v : l1) acc += double(v) * v;
+        k_floor<<<nblk(R), 256>>>(dt, R, float(ldexp(1.0, -24) * sqrt(acc / double(T))));
+        dfree(dl1); dfree(dS);
+        progress.finish();
     }
 
     // state: the current one (what the kernels work on) and the best one of every row
@@ -1561,7 +1725,7 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
         for (int64_t r0 = 0; r0 < R; r0 += RC) {
             const int64_t rc = std::min(RC, R - r0);
-            if (gemm_D(dA, T, n, dE + (size_t) r0 * n, rc, dD, T)) return -1;
+            if (compute_D(dE + (size_t) r0 * n, rc, dD, T)) return -1;
             k_scatter_add<<<nblk(rc * T), 256>>>(Gd, TO, dtok, dD, T, rc, r0, dc, alpha);
         }
         return 0;
@@ -1579,7 +1743,11 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         for (int64_t r0 = 0; r0 < R; r0 += RC) {
             const int64_t rc = std::min(RC, R - r0);
             k_gather_grp<<<nblk(rc * T), 256>>>(dD, Gd, TO, dtok, T, rc, r0);
-            CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) rc, (int) T, &a, dAc, n, dD, (int) T, &zero, dV + (size_t) r0 * n, n));
+            if (each_weighted_A([&](const float * A, int64_t first, int64_t count) -> int {
+                const float beta = first ? 1.0f : 0.0f;
+                CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) rc, (int) count, &a, A, n, dD + first, (int) T, &beta, dV + size_t(r0) * n, n));
+                return 0;
+            })) return -1;
         }
         CK(cudaGetLastError());
     }
@@ -1597,16 +1765,18 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
             k_gather_rows<<<nblk(rc * n), 256>>>(dEg, dE, rowmap, rc, n);
             src = dEg;
         }
-        if (gemm_D(dA, T, n, src, rc, dD, T)) return -1;
+        if (compute_D(src, rc, dD, T)) return -1;
         if (dc || grp) k_finish<<<nblk(rc * T), 256>>>(dD, T, rc, dc, Gd, dtok, TO, rowmap, r0);
         return 0;
     };
+    optiq_progress * eval_progress = nullptr;
     auto eval = [&]() -> int {
         k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
         for (int64_t r0 = 0; r0 < R; r0 += RC) {
             const int64_t rc = std::min(RC, R - r0);
             if (build_D(r0, rc, nullptr)) return -1;
             objective(r0, rc, nullptr, dO + r0, dt);
+            if (eval_progress) eval_progress->advance(rc);
         }
         CK(cudaGetLastError());
         CK(cudaMemcpy(hO.data(), dO, R * sizeof(robj), cudaMemcpyDeviceToHost));
@@ -1660,6 +1830,8 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     };
 
     // ---- starts: per row the better of the given quantizations
+    optiq_progress start_progress(progress_prefix + "evaluate starts", R * sl->n_starts, show_progress, "rows");
+    eval_progress = &start_progress;
     for (int si = 0; si < sl->n_starts; ++si) {
         if (unpack_start(si)) return -1;
         if (eval()) return -1;
@@ -1673,6 +1845,8 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         if (verbose) fprintf(stderr, "optiq-engine: start %d better than the first one on %zu of %lld rows\n", si, take.size(), (long long) R);
         if (copy_to_best(take)) return -1;
     }
+    eval_progress = nullptr;
+    start_progress.finish();
     auto broken = [&](const robj & o) { return !(std::isinf(o.J) && o.J < 0); };
     rep->start_broken = 0;
     for (int64_t r = 0; r < R; ++r) rep->start_broken += broken(hB[r]);
@@ -1683,10 +1857,13 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     // ---- phase 1: rows with broken tokens descend on J (codes, second order on the exact tilted distribution,
     //      batches verified on the exact J with a line search over the share of moves)
     rep->j_iters = 0;
+    optiq_progress tail_progress(progress_prefix + "tail J search", 0, show_progress);
     for (int it = 0; it < 64; ++it) {
         std::vector<int> brk;
         for (int64_t r = 0; r < R; ++r) if (broken(hB[r])) brk.push_back((int) r);
         if (brk.empty()) break;
+        tail_progress.set(it + 1);
+        if (show_progress) fprintf(stderr, "progress [%stail J] iteration %d/64 max, broken rows %zu/%lld\n", progress_prefix.c_str(), it + 1, brk.size(), (long long) R);
         if (load_best()) return -1;
         k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
         const int nr = (int) brk.size();
@@ -1694,27 +1871,28 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         float *dGJ, *dHJ, *dW1, *dW2;
         robj * dlo;
         DA(dGJ, (size_t) nr * n * 4); DA(dHJ, (size_t) nr * n * 4);
-        DA(dW1, (size_t) RC * T * 4); DA(dW2, (size_t) RC * T * 4); DA(dlo, RC * sizeof(robj));
-        if (!dA2) {                                         // A squared, only rows with broken tokens need it
-            DA(dA2, (size_t) T * n * 4);
-            k_square<<<nblk((int64_t) T * n), 256>>>(dA, dA2, (int64_t) T * n);
-        }
+        DA(dW1, size_t(RC) * TC * 4); DA(dW2, size_t(RC) * TC * 4); DA(dlo, RC * sizeof(robj));
+        if (!dA2) DA(dA2, size_t(TC) * n * 4);
         for (int b0 = 0; b0 < nr; b0 += (int) RC) {
-            const int bc = (int) std::min<int64_t>(RC, nr - b0);
+            const int bc = int(std::min<int64_t>(RC, nr - b0));
             if (build_D(0, bc, drows + b0)) return -1;
             std::vector<robj> lo(bc);
             for (int k = 0; k < bc; ++k) lo[k] = hB[brk[b0 + k]];
             CK(cudaMemcpy(dlo, lo.data(), bc * sizeof(robj), cudaMemcpyHostToDevice));
-            dim3 grid((unsigned) std::min<int64_t>((T + 255) / 256, 2048), (unsigned) bc);
-            k_tilt_weights<<<grid, 256>>>(dD, T, TO, dlo, dW1, dW2);
-            // only the slice tokens move: the weights times c (and c^2 for the curvature)
-            if (dc) {
-                k_scale_rows_by<<<nblk((int64_t) bc * T), 256>>>(dW1, T, bc, dc);
-                k_scale_rows_by<<<nblk((int64_t) bc * T), 256>>>(dW2, T, bc, dc);
-                k_scale_rows_by<<<nblk((int64_t) bc * T), 256>>>(dW2, T, bc, dc);
-            }
-            CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, bc, (int) T, &one, dA, n, dW1, (int) T, &zero, dGJ + (size_t) b0 * n, n));
-            CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, bc, (int) T, &one, dA2, n, dW2, (int) T, &zero, dHJ + (size_t) b0 * n, n));
+            if (each_A([&](const float * A, int64_t first, int64_t count) -> int {
+                k_square<<<nblk(count * n), 256>>>(A, dA2, count * n);
+                dim3 grid(unsigned(std::min<int64_t>((count + 255) / 256, 2048)), unsigned(bc));
+                k_tilt_weights<<<grid, 256>>>(dD, count, TO, dlo, dW1, dW2, T, first);
+                if (dc) {
+                    k_scale_rows_by<<<nblk(int64_t(bc) * count), 256>>>(dW1, count, bc, dc + first);
+                    k_scale_rows_by<<<nblk(int64_t(bc) * count), 256>>>(dW2, count, bc, dc + first);
+                    k_scale_rows_by<<<nblk(int64_t(bc) * count), 256>>>(dW2, count, bc, dc + first);
+                }
+                const float beta = first ? 1.0f : 0.0f;
+                CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, bc, (int) count, &one, A, n, dW1, (int) count, &beta, dGJ + size_t(b0) * n, n));
+                CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, bc, (int) count, &one, dA2, n, dW2, (int) count, &beta, dHJ + size_t(b0) * n, n));
+                return 0;
+            })) return -1;
         }
         CK(cudaMemset(dmaxg, 0, nr * 4));
         dim3 gm((n + 255) / 256, nr);
@@ -1743,6 +1921,7 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         if (!any) break;
     }
 
+    tail_progress.finish();
     if (verbose) {
         int64_t b = 0;
         for (int64_t r = 0; r < R; ++r) b += broken(hB[r]);
@@ -1791,7 +1970,10 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     }
     rep->passes = 0;
     const int max_moves = getenv("OPTIQ_MAXMOVES") ? atoi(getenv("OPTIQ_MAXMOVES")) : 1 << 22;
+    optiq_progress descent_progress(progress_prefix + "kappa2 search", 0, show_progress);
     for (int pass = 0; pass < 8; ++pass) {
+        descent_progress.set(pass + 1);
+        if (show_progress) fprintf(stderr, "progress [%skappa2] pass %d/8 max\n", progress_prefix.c_str(), pass + 1);
         if (load_best()) return -1;
         CK(cudaMemset(dstats, 0, 64));
         if (prof_on) CK(cudaMemset(dprof, 0, 64));
@@ -1852,6 +2034,7 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         ++rep->passes;
         if (keep.empty()) break;
     }
+    descent_progress.finish();
     if (verbose) fprintf(stderr, "optiq-engine: phase 2 %.3f s, %d passes\n", since(t_p2), rep->passes);
 
     if (load_best()) return -1;
@@ -1888,10 +2071,16 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     }
     dfree(dX); dfree(dE); dfree(dD); dfree(dt); dfree(dc); dfree(dV); dfree(dA2); dfree(dEg); dfree(dOl);
     if (!keepA) { dfree(dA); dfree(dG); }
+    else {
+        g_sh.id = sl->share_id; g_sh.dev = sl->device; g_sh.T = T; g_sh.n = n;
+        g_sh.dA = dA; g_sh.dG = dG; g_sh.streamed = streamed;
+        allocations.forget(dA); allocations.forget(dG);
+    }
     dfree(dq); dfree(dls); dfree(dlm); dfree(dd); dfree(ddm);
     dfree(bq); dfree(bls); dfree(blm); dfree(bd); dfree(bdm);
     dfree(dB); dfree(dO); dfree(dmask); dfree(drows); dfree(dmaxg); dfree(dthr);
     dfree(dtok); dfree(dinm); dfree(omaxp); dfree(omaxn); dfree(osq);
     dfree(dGs); dfree(dGb); dfree(dG0); dfree(dstats); dfree(dprof); dfree(dZd); dfree(dZm); dfree(dUd); dfree(dUm);
+    shared_guard.success = true;
     return 0;
 }

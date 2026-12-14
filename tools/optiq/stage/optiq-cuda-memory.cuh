@@ -1,0 +1,283 @@
+#pragma once
+
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <vector>
+#include "optiq-copy.h"
+#include "optiq-storage.h"
+
+// Track every temporary allocation, including the ones made before an error.
+// Explicit frees remove entries; persistent shared-A state must be detached.
+struct oq_cuda_allocations;
+static thread_local oq_cuda_allocations * oq_current_allocations = nullptr;
+struct oq_cuda_allocations {
+    struct entry { void * p; int device; size_t bytes; };
+    std::vector<entry> live;
+    size_t limit = SIZE_MAX, external = 0, allocated = 0;
+    oq_cuda_allocations * previous = oq_current_allocations;
+    oq_cuda_allocations() { oq_current_allocations = this; }
+    oq_cuda_allocations(const oq_cuda_allocations &) = delete;
+    oq_cuda_allocations & operator=(const oq_cuda_allocations &) = delete;
+    void forget(void * p) {
+        const auto it = std::find_if(live.begin(), live.end(), [=](const entry & e) { return e.p == p; });
+        if (it != live.end()) { allocated -= it->bytes; live.erase(it); }
+    }
+    ~oq_cuda_allocations() {
+        int original = 0; cudaGetDevice(&original);
+        std::array<bool, 16> touched{};
+        for (const auto & e : live) {
+            cudaSetDevice(e.device);
+            cudaFreeAsync(e.p, cudaStreamPerThread);
+            if (e.device >= 0 && e.device < 16) touched[e.device] = true;
+        }
+        for (int d = 0; d < 16; ++d) if (touched[d]) {
+            cudaSetDevice(d); cudaStreamSynchronize(cudaStreamPerThread);
+        }
+        cudaSetDevice(original);
+        oq_current_allocations = previous;
+    }
+};
+
+static size_t oq_env_mb(const char * key, size_t fallback) {
+    const char * s = std::getenv(key);
+    if (!s) return fallback;
+    char * end = nullptr;
+    const auto n = std::strtoull(s, &end, 10);
+    if (*s == '-' || end == s || *end || !n || n > (SIZE_MAX >> 20)) {
+        fprintf(stderr, "invalid %s (expected positive MiB)\n", key);
+        return 0;
+    }
+    return size_t(n) << 20;
+}
+
+static std::recursive_mutex & oq_device_mutex(int device) {
+    static std::recursive_mutex locks[16];
+    return locks[std::max(0, std::min(device, 15))];
+}
+
+// A large host matrix (the activations of a stage) registered with the driver, so the DMA engine reads it in place: no staging
+// copy on the CPU, and the full PCIe rate (24 GiB/s per GPU on a Gen4 x16 slot, against 9-11 GiB/s through the staging slots,
+// which two GPUs share the memory bandwidth of the host for). The range is shared by all threads and released with the last user;
+// a file mapping cannot be registered, then the caller falls back to the staging path. Registering costs ~8 GiB/s.
+class oq_pinned_range {
+    struct entry { size_t bytes = 0; int refs = 0; };
+    static std::mutex & lock() { static std::mutex m; return m; }
+    static std::map<const void *, entry> & table() { static std::map<const void *, entry> t; return t; }
+    static std::set<const void *> & refused() { static std::set<const void *> r; return r; }
+    const void * held = nullptr;
+public:
+    oq_pinned_range() = default;
+    oq_pinned_range(const oq_pinned_range &) = delete;
+    oq_pinned_range & operator=(const oq_pinned_range &) = delete;
+    ~oq_pinned_range() { release(); }
+    // The registration of a block lives while the block is in use (the storage calls forget() when the block goes to its pool
+    // or back to the system: pinned pages cannot be reclaimed): the gate and up tensors of a stage pin it once, not once each.
+    static void forget(void * base, size_t bytes) {
+        std::lock_guard<std::mutex> guard(lock());
+        const char * lo = static_cast<const char *>(base), * hi = lo + bytes;
+        for (auto it = table().begin(); it != table().end();) {
+            const char * q = static_cast<const char *>(it->first);
+            if (q >= lo && q < hi) { cudaHostUnregister(const_cast<void *>(it->first)); it = table().erase(it); } else ++it;
+        }
+        for (auto it = refused().begin(); it != refused().end();) {
+            const char * q = static_cast<const char *>(*it);
+            if (q >= lo && q < hi) it = refused().erase(it); else ++it;
+        }
+    }
+    bool acquire(const void * p, size_t bytes) {
+        static const bool hooked = (optiq_storage_detail::before_free = &oq_pinned_range::forget, true);
+        (void) hooked;
+        if (held || !p || !bytes) return false;
+        std::lock_guard<std::mutex> guard(lock());
+        auto it = table().find(p);
+        if (it != table().end()) {
+            if (it->second.bytes >= bytes) { ++it->second.refs; held = p; return true; }
+            if (it->second.refs) return false;
+            cudaHostUnregister(const_cast<void *>(p));         // a larger matrix in the same block: register it again
+            table().erase(it);
+        }
+        if (refused().count(p)) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const cudaError_t e = cudaHostRegister(const_cast<void *>(p), bytes, cudaHostRegisterPortable);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            refused().insert(p);
+            fprintf(stderr, "optiq-engine: cannot pin %zu MiB of activations (%s); staging through pinned slots\n", bytes >> 20, cudaGetErrorString(e));
+            return false;
+        }
+        fprintf(stderr, "optiq-engine: pinned %zu MiB of activations in %.1f s; transfers read them in place\n", bytes >> 20,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        table()[p] = {bytes, 1}; held = p;
+        return true;
+    }
+    void release() {
+        if (!held) return;
+        std::lock_guard<std::mutex> guard(lock());
+        auto it = table().find(held);
+        if (it != table().end() && it->second.refs > 0) --it->second.refs;
+        held = nullptr;
+    }
+};
+
+// Pinned and device tile slots, kept per thread between calls. cudaHostAlloc / cudaFreeHost / cudaFree synchronize the whole
+// device, so allocating them for every call (thousands of members in a MoE stage) stalled the other workers of the GPU.
+// A thread holds at most one set; optiq_engine_release() (every worker calls it before it ends) gives it back.
+struct oq_tile_set {
+    int device = -1;
+    size_t capacity = 0;
+    float * host[2] = {nullptr, nullptr};
+    float * dev[2] = {nullptr, nullptr};
+    cudaEvent_t ready[2] = {nullptr, nullptr}, consumed[2] = {nullptr, nullptr};
+    cudaStream_t copy = nullptr;
+    bool held() const { return copy != nullptr; }
+    void release() {
+        if (!held()) return;
+        int original = 0; cudaGetDevice(&original); cudaSetDevice(device);
+        for (int i = 0; i < 2; ++i) {
+            if (dev[i]) cudaFree(dev[i]);
+            if (host[i]) cudaFreeHost(host[i]);
+            if (ready[i]) cudaEventDestroy(ready[i]);
+            if (consumed[i]) cudaEventDestroy(consumed[i]);
+        }
+        cudaStreamDestroy(copy);
+        cudaSetDevice(original);
+        *this = oq_tile_set();
+    }
+    ~oq_tile_set() { release(); }
+};
+static thread_local oq_tile_set oq_tiles_cached;
+
+// Two independent slots. A slot's host and device memory cannot be overwritten
+// until its consumed event completes. Copy(k+1) overlaps compute(k).
+class oq_activation_tiles {
+    struct slot {
+        float * host = nullptr;
+        float * device = nullptr;
+        cudaEvent_t ready = nullptr, consumed = nullptr;
+        bool used = false;
+    };
+    slot slots[2];
+    cudaStream_t copy = nullptr;
+    const float * source = nullptr;
+    int width = 0, device = 0;
+    int64_t count = 0, tile = 0;
+    uint64_t transferred = 0, passes = 0;
+    size_t slot_bytes = 0;
+    bool complete = false, direct = false;
+    double host_copy_seconds = 0, slot_wait_seconds = 0, pipeline_seconds = 0;
+public:
+    oq_activation_tiles() = default;
+    oq_activation_tiles(const oq_activation_tiles &) = delete;
+    oq_activation_tiles & operator=(const oq_activation_tiles &) = delete;
+    ~oq_activation_tiles() {
+        if (!source) return;
+        int original = 0; cudaGetDevice(&original); cudaSetDevice(device);
+        const auto drain_start = std::chrono::steady_clock::now();
+        // Finish both queues before freeing pinned memory or destroying events.
+        if (copy) cudaStreamSynchronize(copy);
+        cudaStreamSynchronize(cudaStreamPerThread);
+        pipeline_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - drain_start).count();
+        if (transferred && (getenv("OPTIQ_PROFILE") || (count >= 100000 && size_t(count) * width * 4 >= (size_t(1) << 30)))) {
+            fprintf(stderr, "transfer [GPU%d] passes %llu, uploaded %.2f GiB, host-copy %.2f s, slot-wait %.2f s, pipeline %.2f s, effective %.2f GiB/s\n",
+                    device, (unsigned long long) passes, double(transferred) / (1ULL << 30), host_copy_seconds, slot_wait_seconds,
+                    pipeline_seconds, double(transferred) / (1ULL << 30) / std::max(pipeline_seconds, 1e-9));
+        }
+        if (copy && complete) {                           // idle and fully built: keep it for the next call of this thread
+            oq_tile_set & c = oq_tiles_cached;
+            c.release();
+            c.device = device; c.capacity = slot_bytes; c.copy = copy;
+            for (int i = 0; i < 2; ++i) { c.host[i] = slots[i].host; c.dev[i] = slots[i].device; c.ready[i] = slots[i].ready; c.consumed[i] = slots[i].consumed; }
+            copy = nullptr;
+        } else {
+            for (auto & s : slots) {
+                if (s.device) cudaFree(s.device);
+                if (s.host) cudaFreeHost(s.host);
+                if (s.ready) cudaEventDestroy(s.ready);
+                if (s.consumed) cudaEventDestroy(s.consumed);
+            }
+            if (copy) cudaStreamDestroy(copy);
+        }
+        cudaSetDevice(original);
+    }
+    int64_t capacity() const { return tile; }
+    // direct: `a` is registered with the driver (oq_pinned_range); its tiles go to the device without a staging copy
+    cudaError_t init(const float * a, int64_t T, int n, size_t bytes, bool read_in_place = false) {
+        if (source || !a || T <= 0 || n <= 0 || !bytes) return cudaErrorInvalidValue;
+        source = a; count = T; width = n; cudaGetDevice(&device);
+        tile = std::min<int64_t>(T, std::min<int64_t>(INT_MAX, std::max<size_t>(1, bytes / (size_t(n) * sizeof(float)))));
+        const size_t size = size_t(tile) * n * sizeof(float);
+        slot_bytes = size;
+        direct = read_in_place;
+        oq_tile_set & c = oq_tiles_cached;
+        if (!direct && c.held() && c.device == device && c.capacity >= size && c.capacity <= 2 * size + (size_t(8) << 20)) {
+            slot_bytes = c.capacity;                  // same-sized set of an earlier call
+            copy = c.copy;
+            for (int i = 0; i < 2; ++i) { slots[i].host = c.host[i]; slots[i].device = c.dev[i]; slots[i].ready = c.ready[i]; slots[i].consumed = c.consumed[i]; }
+            c = oq_tile_set(); c.device = -1;         // ownership moved: the cache must not free them
+            complete = true;
+            return cudaSuccess;
+        }
+        if (!direct) c.release();
+        auto e = cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking); if (e != cudaSuccess) return e;
+        for (auto & s : slots) {
+            if (!direct) { e = cudaHostAlloc((void **) &s.host, size, cudaHostAllocDefault); if (e != cudaSuccess) return e; }
+            e = cudaMalloc((void **) &s.device, size); if (e != cudaSuccess) return e;
+            e = cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming); if (e != cudaSuccess) return e;
+            e = cudaEventCreateWithFlags(&s.consumed, cudaEventDisableTiming); if (e != cudaSuccess) return e;
+        }
+        complete = !direct;                               // an in-place set holds no pinned slots worth keeping
+        return cudaSuccess;
+    }
+    template<class F> int each(F && compute) {
+        const auto pass_start = std::chrono::steady_clock::now();
+        struct pass_time {
+            double & seconds;
+            std::chrono::steady_clock::time_point start;
+            ~pass_time() { seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
+        } time{pipeline_seconds, pass_start};
+        ++passes;
+        auto consume = [&](int64_t k) -> int {
+            auto & s = slots[k % 2];
+            auto e = cudaStreamWaitEvent(cudaStreamPerThread, s.ready, 0);
+            if (e != cudaSuccess) return -1;
+            const int64_t start = k * tile, size = std::min(tile, count - start);
+            if (compute(s.device, start, size)) return -1;
+            e = cudaEventRecord(s.consumed, cudaStreamPerThread);
+            if (e != cudaSuccess) return -1;
+            s.used = true;
+            return 0;
+        };
+        const int64_t blocks = (count + tile - 1) / tile;
+        for (int64_t k = 0; k < blocks; ++k) {
+            auto & s = slots[k % 2];
+            const auto wait_start = std::chrono::steady_clock::now();
+            if (s.used && cudaEventSynchronize(s.consumed) != cudaSuccess) return -1;
+            slot_wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
+            const int64_t start = k * tile, size = std::min(tile, count - start);
+            const float * from = source + size_t(start) * width;
+            if (!direct) {
+                const auto copy_start = std::chrono::steady_clock::now();
+                optiq_parallel_copy(s.host, from, size_t(size) * width * sizeof(float));
+                host_copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_start).count();
+                from = s.host;
+            }
+            transferred += size_t(size) * width * sizeof(float);
+            auto e = cudaMemcpyAsync(s.device, from, size_t(size) * width * sizeof(float), cudaMemcpyHostToDevice, copy);
+            if (e != cudaSuccess) return -1;
+            if (cudaEventRecord(s.ready, copy) != cudaSuccess) return -1;
+            if (k && consume(k - 1)) return -1;
+        }
+        if (blocks && consume(blocks - 1)) return -1;
+        return 0;
+    }
+};

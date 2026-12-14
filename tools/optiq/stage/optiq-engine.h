@@ -36,8 +36,8 @@ typedef struct {
     int           n_starts;
     int           device;
     int           type;       // OQ_Q2_K .. OQ_Q6_K of optiq-fmt.h (0: Q4_K)
-    uint64_t      share_id;   // != 0: A, c, T and n are the same as in the last call of this thread with this id, the
-                              // device copy of A and its Gram matrix are reused (gate and up of one expert)
+    uint64_t      share_id;   // != 0: A, c, T and n are unchanged for this id. Reuse the Gram matrix and, on the
+                              // resident path, the device copy of A (gate and up of one expert).
 } optiq_slice;
 
 typedef struct {
@@ -58,6 +58,9 @@ void optiq_engine_release(void);
 void optiq_engine_trim(void);
 
 int optiq_device_count(void);
+
+// Admission limit for a single group shard (two output buffers plus engine workspace).
+int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows);
 
 // D [R][T] = c o (E A') on the GPU
 int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, float * D, int device);
