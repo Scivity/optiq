@@ -957,6 +957,31 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * GGML_CUDA_RESTR
     }
 }
 
+// bf16 hi/lo: an fp32 value as the sum of two bf16, hi = bf16(x) and lo = bf16(x - hi), about 16 bits of mantissa. A product
+// of two such values is the sum of the products of the halves (hi*hi + hi*lo + lo*hi, the lo*lo term is below the rounding of
+// the accumulator), accumulated in fp32 on tensor cores, so a critical fp32 matmul can run as bf16 MMAs
+static __device__ __forceinline__ void ggml_cuda_bf16_split(float x, nv_bfloat16 & hi, nv_bfloat16 & lo) {
+    hi = __float2bfloat16(x);
+    lo = __float2bfloat16(x - __bfloat162float(hi));
+}
+
+// the same for a pair, packed as bf16x2 (the MMA operand layout)
+static __device__ __forceinline__ void ggml_cuda_bf16_split2(float2 x, nv_bfloat162 & hi, nv_bfloat162 & lo) {
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || (defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA))
+    // the packed conversion is one instruction; the intrinsics are declared from sm_80
+    hi = __float22bfloat162_rn(x);
+    const float2 rounded = __bfloat1622float2(hi);
+    lo = __float22bfloat162_rn(make_float2(x.x - rounded.x, x.y - rounded.y));
+#else
+    ggml_cuda_bf16_split(x.x, hi.x, lo.x);
+    ggml_cuda_bf16_split(x.y, hi.y, lo.y);
+#endif
+}
+
+static __device__ __forceinline__ float ggml_cuda_bf16_join(nv_bfloat16 hi, nv_bfloat16 lo) {
+    return __bfloat162float(hi) + __bfloat162float(lo);
+}
+
 static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #if CUDART_VERSION >= 12080
     const nv_bfloat16 e = __nv_cvt_e8m0_to_bf16raw(x);

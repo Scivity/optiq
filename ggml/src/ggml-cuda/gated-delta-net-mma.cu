@@ -29,20 +29,17 @@ template <int R, int C> struct matrix {
         store(r, c, x.x);
         store(r, c + 1, x.y);
 #else
-        const int    i                            = index(r, c);
-        const auto   h                            = __float22bfloat162_rn(x);
-        const float2 rounded                      = __bfloat1622float2(h);
+        const int  i = index(r, c);
+        nv_bfloat162 h, l;
+        ggml_cuda_bf16_split2(x, h, l);
         *reinterpret_cast<nv_bfloat162 *>(hi + i) = h;
-        *reinterpret_cast<nv_bfloat162 *>(lo + i) =
-            __float22bfloat162_rn(make_float2(x.x - rounded.x, x.y - rounded.y));
+        *reinterpret_cast<nv_bfloat162 *>(lo + i) = l;
 #endif // GGML_USE_MUSA
     }
 
     __device__ __forceinline__ void store(int r, int c, float x) {
-        const int  i = index(r, c);
-        const bf16 h = __float2bfloat16(x);
-        hi[i]        = h;
-        lo[i]        = __float2bfloat16(x - __bfloat162float(h));
+        const int i = index(r, c);
+        ggml_cuda_bf16_split(x, hi[i], lo[i]);
     }
 };
 
