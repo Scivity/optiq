@@ -1,3 +1,4 @@
 build/
 *.q
 *.o
+__pycache__/
