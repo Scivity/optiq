@@ -6,17 +6,17 @@ super-block scales). It is a GPU search, not a closed-form rounding rule: every 
 empirical distribution of the output error over a sample set of tokens.
 
 > [!IMPORTANT]
-> **If a tensor takes long to "heal", stop the run, give that tensor more bits in that layer, and resume.** The log shows it: a
-> stage or the MoE group stays on one tensor for many minutes, and the number of broken rows hardly moves between the passes
-> (`member broken rows 7838 -> 7835` in the second sweep of the group, which took 1438 s; the first took 1550 s, 10183 -> 10112,
-> mean kappa2 1e-3 against 1e-5 in a healthy layer). A row is broken at the start when the type of the tensor cannot keep some
-> token under the bound of the tail, which happens where a layer has outlier activations. The search cannot create precision that
-> the format does not have, and it may go on for more than an hour without a change in the result (a healthy layer takes about
-> five minutes). What to do: stop the run (the rows of the finished layers are on disk), raise the type of that tensor in that
-> layer in the recipe (`ffn_down_exps` q6_K to q8_0 costs 62 MiB in a layer of Qwen4-35B-A3B; `ffn_gate_exps` and `ffn_up_exps` q5_K
-> to q6_K, 34 MiB each), move the rows of that layer and of the later ones out of the output directory so that rows of the old type
-> are not mixed with the new ones, and take the run up again with `--ol-from N --ol-load-rows <dir> --ol-recipe <edited recipe>`
-> (see [Build and usage](#build-and-usage)). Use the same recipe for the export.
+> **A tensor that heals for long: stop the run, give it more bits in that layer, resume.** The log shows it: the stage sits on one tensor for
+> many minutes and the broken rows hardly move between the passes (`member broken rows 7838 -> 7835`, 1438 s). The type cannot keep some
+> token under the bound of the tail (outlier activations), and the search cannot add precision the format does not have. Raise the type of
+> that tensor in that layer in the recipe (`ffn_down_exps` q6_K to q8_0 **costs 62 MiB** a layer in Qwen4-35B-A3B; if q8_0 does not converge
+> either, keep it in bf16: `type: bf16, method: plain`), move the rows of that layer and the later ones out of the output directory, and resume
+> with `--ol-from N --ol-load-rows <dir> --ol-recipe <edited recipe>`. Export with the same recipe.
+
+> [!TIP]
+> **Measure the quality with `optiq-quality`** ([docs](docs/optiq-quality.md)). The reference model writes the continuation (by default of 150 built-in chat prompts in
+> 25 languages; with `-f text` of windows of a text, which is what a base model takes), and the quantized model is compared with it at every position of the
+> continuation (TV, CVaR, LDD): no teacher forcing on a dataset. Perplexity and KL divergence, which are teacher-forced on a text, are `llama-perplexity` as it is.
 
 The tree is a trimmed llama.cpp (upstream commit `8e821c7`, CPU and CUDA backends only) plus the OptiQ tools in
 `tools/optiq`. The engine only needs a weight matrix, the inputs of its matmul and, for MoE, the routing; what is specific
@@ -499,8 +499,8 @@ CUDA=0 ./build.sh       # CPU only (the engine and optiq-layer need CUDA)
 
 Needs cmake, a C++17 compiler and the CUDA toolkit (and Python with the `gguf-py` of this tree for the recipe helper).
 Binaries land in `build/bin`: `llama-quantize`, `llama-imatrix`, `llama-perplexity`, `llama-gguf-split`, `optiq-layer`,
-`optiq-stage`, `optiq-fmt-test`. To rebuild only what OptiQ needs:
-`cmake --build build -j --target llama-quantize optiq-layer optiq-stage llama-perplexity`. Models are passed as files
+`optiq-stage`, `optiq-quality`, `optiq-fmt-test`. To rebuild only what OptiQ needs:
+`cmake --build build -j --target llama-quantize optiq-layer optiq-stage optiq-quality llama-perplexity`. Models are passed as files
 (`-hf` downloads are disabled).
 
 ### Step by step
@@ -583,7 +583,16 @@ llama-quantize --recipe recipe.yaml --optiq-dir rows models/model-bf16.gguf mode
 It prints `OptiQ rows (q4_K)` on every tensor that took the rows from step 4, the others are quantized by ggml. Every
 option of `llama-quantize` works (`--imatrix`, `--tensor-type`, `--keep-split`, `--override-kv`, ...).
 
-**Step 6. Measure it** against the bf16 model, the stock file next to it:
+**Step 6. Measure it** against the bf16 model, the stock file next to it. The quality of a quantization is measured with `optiq-quality`
+([docs/optiq-quality.md](docs/optiq-quality.md)): the bf16 model answers 150 built-in chat prompts (25 languages, the usual kinds of tasks) greedily, and every quantized model is compared
+with it at every position of the answer, by the chance that it picks another token (TV), the same chance in its worst 10 % and 1 % of the positions (CVaR) and the move of the state before the
+vocabulary over its room to the nearest decision boundary (LDD). Several models go into one table (`-f text` takes windows of a text instead, `--prompts file` your own prompts):
+
+```
+optiq-quality --ref-model models/model-bf16.gguf -m model-optiq-Q4_K_M.gguf -m stock-Q4_K_M.gguf -ngl 99
+```
+
+For the mainstream metrics, perplexity and KL divergence, which is what quantizations are usually reported in, use `llama-perplexity` as it is:
 
 ```
 W=pansophia-heldout.txt

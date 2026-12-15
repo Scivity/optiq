@@ -1,0 +1,150 @@
+Explain in two short paragraphs why the sky is blue and why sunsets are red.
+Write a Python function that returns the n-th Fibonacci number without recursion, then state its time and space complexity.
+Объясни простыми словами, что такое квантование нейронной сети и зачем оно нужно.
+What is the derivative of x^3 * sin(x)? Show each step.
+请用三句话概括《红楼梦》的主要情节。
+Erkläre den Unterschied zwischen Wetter und Klima und gib zwei Beispiele.
+Translate into English: « Le rendez-vous a été reporté à jeudi après-midi, merci de confirmer votre présence. »
+Dame una receta sencilla de tortilla de patatas y explica cómo evitar que se pegue a la sartén.
+Write a SQL query that returns the five customers with the largest total order amount from the tables customers(id, name) and orders(id, customer_id, amount).
+東京から京都まで電車で行く方法を、初めて旅行する人に向けて説明してください。
+Какие три главные причины привели к началу Первой мировой войны? Ответь кратко.
+Describe how a hash table handles collisions and compare chaining with open addressing.
+اشرح بإيجاز كيف تعمل الألواح الشمسية وكيف تحول ضوء الشمس إلى كهرباء.
+Escreva um e-mail curto e educado pedindo o adiamento de uma reunião de segunda para quarta-feira.
+Write a short poem about a lighthouse keeper in winter.
+भारत में मानसून क्यों आता है? सरल भाषा में समझाइए।
+Three friends, Ann, Bob and Carl, each own a different pet: a cat, a dog and a parrot. Ann does not own the dog, and Bob owns neither the cat nor the parrot. Who owns which pet? Explain your reasoning.
+파이썬에서 리스트와 튜플의 차이점을 예시와 함께 설명해 주세요.
+Spiega la differenza tra il passato prossimo e l'imperfetto in italiano con due esempi ciascuno.
+Extract the name, the date and the city from this sentence and answer only with a JSON object: "Maria Lopez will present her paper on 14 March 2025 in Lisbon."
+Türkiye'de kahvaltı kültürünü anlatan kısa bir paragraf yaz.
+Напиши на C++ функцию, которая проверяет, является ли строка палиндромом, игнорируя регистр и пробелы.
+一个水池有两个进水管和一个出水管，单开甲管6小时注满，单开乙管4小时注满，单开出水管12小时放空。三管齐开，多少小时注满？请写出过程。
+Summarize the following in one sentence: "The city council voted on Tuesday to extend the bike lane network by twelve kilometres, citing a drop in traffic accidents on streets that already have protected lanes. Construction is expected to start next spring and cost about nine million euros."
+Wyjaśnij, czym jest inflacja i jak wpływa na codzienne zakupy.
+Поясни, як працює вакцина, простими словами для школяра.
+Schrijf een korte, vriendelijke reactie op een klant die klaagt over een late levering.
+Förklara skillnaden mellan en kondensator och ett motstånd i en elektrisk krets.
+Hãy giải thích ngắn gọn sự khác nhau giữa TCP và UDP.
+Berikan tiga tips untuk belajar bahasa asing dengan efektif dan jelaskan masing-masing.
+Write a bash one-liner that counts how many lines in all .log files of the current directory contain the word ERROR.
+Schreibe eine Rust-Funktion, die eine Liste von Zahlen entgegennimmt und deren Median zurückgibt.
+Rédige un court dialogue entre un client et un libraire qui cherche un roman policier à offrir.
+Si un tren sale a las 9:15 y llega a las 12:45 recorriendo 280 km, ¿cuál es su velocidad media? Explica el cálculo.
+Explique o que é o efeito estufa e cite duas ações individuais para reduzi-lo.
+اكتب فقرة قصيرة عن أهمية القراءة للأطفال.
+הסבר בקצרה מהו אלגוריתם מיון בועות וכתוב אותו בפסאודו־קוד.
+Is 2027 a prime number? Explain how you checked.
+I have a job interview tomorrow and I am nervous. Give me five practical tips for tonight and tomorrow morning.
+次の文を丁寧な敬語に書き換えてください：「明日の会議、出られないから資料だけ送っておいて。」
+Explain what a closure is in JavaScript and show a small example with a counter.
+Why did the Roman Republic become an empire? Give three causes.
+Придумай короткий рассказ из пяти предложений о роботе, который впервые увидел море.
+用Python写一个函数，统计一段文本中每个单词出现的次数，并按次数从高到低排序。
+What are the main differences between supervised and unsupervised learning? Give one example of each.
+Classify the sentiment of each review as positive, negative or neutral and answer with a list: 1) "The battery lasts two days, I love it." 2) "It arrived broken and support never replied." 3) "It works as described."
+Fasse in drei Stichpunkten zusammen, warum regelmäßiger Schlaf für die Gesundheit wichtig ist.
+A bat and a ball cost 1.10 dollars in total. The bat costs one dollar more than the ball. How much does the ball cost? Explain.
+Escribe una descripción breve y atractiva para un hotel pequeño frente al mar en Cádiz.
+Rewrite this sentence to be clearer and shorter: "In the event that you are not able to attend the meeting that is scheduled for tomorrow, it would be greatly appreciated if you could inform us in advance."
+Fix the bug in this Python code and explain what was wrong: def avg(xs): return sum(xs) / len(xs)  (it is called with an empty list).
+Write a regular expression that matches a valid IPv4 address and explain each part.
+Convert this CSV to JSON and answer only with the JSON:\nname,age\nAnna,31\nBen,27
+Explain the difference between a process and a thread, with one everyday analogy.
+Give me a 3-day itinerary for Lisbon for someone who likes food and history but dislikes crowds.
+What is the difference between a stock and a bond? Keep it under 120 words.
+Write a unit test in Python (pytest) for a function is_leap_year(year) that covers the edge cases.
+Explain recursion to a ten-year-old using a story.
+List the pros and cons of working remotely for a small software team.
+Correct the grammar and keep the meaning: "Me and him goes to the market yesterday for buy some fruits."
+A farmer has chickens and cows, 30 heads and 74 legs in total. How many of each are there? Show the equations.
+What are the symptoms of dehydration and when should someone see a doctor? General information only.
+Explain the git commands needed to create a branch, commit a change, and merge it back into main.
+Suggest five names for a small bakery that specializes in sourdough, and say why each works.
+Summarize the idea of the trolley problem and give one argument for each side.
+Write a polite message declining a job offer while keeping the door open for the future.
+Explain what Big-O notation means and compare O(n log n) with O(n^2) for sorting a million items.
+Extract all the dates from this text and list them in ISO format: "We met on 3 March 2021, signed on 12/04/2021 and closed the deal on April 30th, 2021."
+I have eggs, rice, spinach and cheese. Suggest a dinner I can cook in twenty minutes and give the steps.
+Explain why the Monty Hall problem favors switching doors.
+Write a function in C that reverses a string in place, and describe the pointer logic.
+Describe the water cycle for a school presentation in about 150 words.
+What is the difference between "affect" and "effect"? Give two example sentences for each.
+Give a short, balanced overview of the causes of the 2008 financial crisis.
+Rewrite this paragraph in a formal academic tone: "We tried a bunch of stuff and it kinda worked, but it was slow and honestly pretty messy."
+Объясни разницу между процессом и потоком в операционной системе на простом примере.
+Составь план подготовки к марафону на 12 недель для человека, который сейчас пробегает 5 километров.
+Исправь ошибки в тексте: «Я вчера ходил в магазин и купил там хлеп, малако и сыр. Потом пошёл домой и приготовил ужин.»
+Реши задачу: в классе 28 учеников, мальчиков на 4 больше, чем девочек. Сколько мальчиков и сколько девочек?
+Напиши короткое поздравление коллеге с юбилеем, тёплое, но без излишней пафосности.
+Что такое инфляция и почему центральные банки повышают ключевую ставку?
+Напиши SQL-запрос, который найдёт сотрудников с зарплатой выше средней по их отделу. Таблица employees(id, name, dept_id, salary).
+Расскажи кратко, чем отличаются бактерии от вирусов.
+请解释什么是递归，并用Python写一个计算阶乘的例子。
+给我一份适合初学者的一周健身计划，每天不超过40分钟。
+把下面这句话翻译成英文：“这家餐厅的菜很好吃，但是服务有点慢。”
+简要说明光合作用的过程和它对地球生命的重要性。
+写一封请假邮件，说明因为身体不适需要请两天假。
+比较一下电动汽车和燃油车的优缺点。
+用通俗的语言解释什么是通货膨胀，并举一个生活中的例子。
+Pythonでリストの重複を取り除いて順序を保つ方法を教えてください。
+日本の四季の特徴を、それぞれ一文で説明してください。
+次の英文を日本語に翻訳してください："Please let me know if you have any questions about the schedule."
+ブロックチェーンとは何か、初心者にもわかるように説明してください。
+健康的な朝食のメニューを三つ提案し、それぞれの利点を述べてください。
+한국의 전통 명절인 설날과 추석의 차이를 설명해 주세요.
+자바스크립트에서 Promise와 async/await의 차이를 예시와 함께 설명해 주세요.
+면접에서 자기소개를 할 때 지켜야 할 점을 다섯 가지 알려 주세요.
+다음 문장을 자연스러운 영어로 번역해 주세요: "주말에 친구들과 함께 등산을 갈 계획이에요."
+Erkläre, wie ein Kühlschrank funktioniert, in einfachen Worten.
+Schreibe eine höfliche Beschwerde-E-Mail an einen Vermieter wegen einer defekten Heizung.
+Was sind die Vor- und Nachteile von Solarenergie für ein Einfamilienhaus?
+Übersetze ins Englische: "Könnten Sie mir bitte sagen, wie ich zum Hauptbahnhof komme?"
+Löse: Ein Rechteck hat einen Umfang von 36 cm und die Länge ist doppelt so groß wie die Breite. Wie groß ist die Fläche?
+Explique la différence entre le passé composé et l'imparfait avec des exemples.
+Donne-moi cinq conseils pour mieux dormir quand on travaille de nuit.
+Écris une fonction JavaScript qui renvoie les nombres pairs d'un tableau, puis explique-la.
+Résume en quelques phrases les causes de la Révolution française.
+Rédige un message poli pour reporter un dîner entre amis à la semaine suivante.
+Explica qué es la fotosíntesis y por qué es importante para la vida en la Tierra.
+Escribe un correo formal solicitando información sobre un curso de programación.
+Resuelve: Si 3 cuadernos cuestan 4,50 euros, ¿cuánto cuestan 8 cuadernos? Muestra los pasos.
+¿Cuáles son las diferencias entre el español de España y el de Latinoamérica? Da ejemplos.
+Traduce al inglés: "Me gustaría reservar una mesa para cuatro personas el sábado por la noche."
+Spiega come funziona un motore elettrico in modo semplice.
+Scrivi una ricetta per una carbonara autentica e indica gli errori comuni da evitare.
+Dammi tre consigli per organizzare meglio il tempo di studio prima di un esame.
+Traduci in inglese: "Domani vorrei visitare il museo, se non piove."
+Explique a diferença entre clima tropical e clima temperado com exemplos.
+Escreva uma função em Python que verifique se um número é primo e explique como funciona.
+Dê cinco dicas para economizar dinheiro no dia a dia sem perder qualidade de vida.
+Traduza para o inglês: "Foi um prazer conhecer você, espero que a gente se encontre de novo."
+اشرح الفرق بين الطقس والمناخ بأمثلة بسيطة.
+اكتب رسالة قصيرة تعتذر فيها عن التأخر في الرد على بريد إلكتروني.
+ما هي فوائد ممارسة الرياضة بانتظام؟ اذكر خمس فوائد.
+ترجم إلى الإنجليزية: "أين أقرب صيدلية من هنا؟"
+इंटरनेट कैसे काम करता है? एक सरल उदाहरण के साथ समझाइए।
+स्वस्थ रहने के लिए पाँच आसान आदतें बताइए।
+इस वाक्य का अंग्रेज़ी में अनुवाद कीजिए: "क्या आप मुझे स्टेशन का रास्ता बता सकते हैं?"
+Yapay zekâ nedir ve günlük hayatta nerelerde kullanılır? Kısaca açıkla.
+Bir iş görüşmesi için kendimi tanıtan kısa bir konuşma yaz.
+Şu cümleyi İngilizceye çevir: "Yarın sabah erkenden yola çıkmamız gerekiyor."
+Opisz krótko, jak działa fotosynteza i dlaczego jest ważna.
+Napisz uprzejmy e-mail z prośbą o przesunięcie terminu spotkania.
+Поясни різницю між кліматом і погодою на прикладах.
+Напиши короткий лист подяки вчителю наприкінці навчального року.
+Leg uit hoe een zonnepaneel stroom opwekt, in eenvoudige taal.
+Geef drie tips om een presentatie spannender te maken.
+Skriv ett kort och vänligt meddelande där du tackar en granne för hjälp med flytten.
+Giải thích ngắn gọn quang hợp là gì và vì sao nó quan trọng.
+Viết một email xin nghỉ phép một ngày vì lý do gia đình.
+Jelaskan perbedaan antara baterai lithium-ion dan baterai timbal-asam.
+Buat jadwal belajar mingguan yang realistis untuk siswa yang bekerja paruh waktu.
+อธิบายความแตกต่างระหว่างอากาศและภูมิอากาศพร้อมตัวอย่าง
+เขียนข้อความขอบคุณเพื่อนร่วมงานที่ช่วยเหลือในโครงการ
+כתוב פונקציה בפייתון שבודקת אם מחרוזת היא פלינדרום והסבר איך היא עובדת.
+Vysvětli jednoduše, jak funguje GPS.
+Εξήγησε με απλά λόγια τι είναι ο πληθωρισμός.
+تفاوت بین برنامه‌نویسی شیءگرا و برنامه‌نویسی تابعی را توضیح بده.
+Scrie o scurtă descriere pentru un hostel de tineret situat în centrul orașului Cluj-Napoca.
