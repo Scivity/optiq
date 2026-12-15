@@ -114,6 +114,22 @@ static std::string export_name(std::string name, const std::string & ftype, bool
     return keep_split ? name : name + ext;
 }
 
+static std::string optiq_export_name(std::string name) {
+    const size_t slash = name.find_last_of("/\\");
+    const size_t base = slash == std::string::npos ? 0 : slash + 1;
+    std::string lower = name.substr(base);
+    for (auto & c : lower) { c = (char) std::tolower((unsigned char) c); }
+    if (lower.find("optiq") != std::string::npos) { return name; }
+    if (lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".gguf") == 0) {
+        lower.resize(lower.size() - 5);
+    }
+    static const std::regex format("[-.](i?q[0-9]+(_[a-z0-9]+)*|bf16|f16|f32|copy)$");
+    std::smatch match;
+    const size_t at = std::regex_search(lower, match, format) ? (size_t) match.position() : lower.size();
+    name.insert(base + at, "-OptiQ");
+    return name;
+}
+
 static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftype, std::string & ftype_str_out) {
     std::string ftype_str;
 
@@ -185,6 +201,7 @@ static void usage(const char * executable) {
     printf("                                      write the type and the method of every tensor as a recipe (works with --dry-run)\n");
     printf("  --optiq-dir DIR\n");
     printf("                                      use the rows <DIR>/<tensor>.q that optiq-layer searched\n");
+    printf("                                      add OptiQ before the format in the output filename (unless already present)\n");
     printf("  --quantized-by NAME, --optiq-repo-url URL\n");
     printf("                                      general.quantized_by and quantize.optiq.repo_url of an export made with --optiq-dir\n");
     printf("  --keep-split\n");
@@ -1010,6 +1027,10 @@ int llama_quantize(int argc, char ** argv) {
             fname_out = export_name(fname_out, ftype_str, params.keep_split);
         }
         arg_idx++;
+    }
+
+    if (!optiq_dir.empty() && !params.dry_run) {
+        fname_out = optiq_export_name(fname_out);
     }
 
     // parse nthreads
