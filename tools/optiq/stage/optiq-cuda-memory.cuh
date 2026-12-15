@@ -3,8 +3,10 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -60,10 +62,32 @@ static size_t oq_env_mb(const char * key, size_t fallback) {
     return size_t(n) << 20;
 }
 
-static std::recursive_mutex & oq_device_mutex(int device) {
-    static std::recursive_mutex locks[16];
-    return locks[std::max(0, std::min(device, 15))];
-}
+// How many calls run on one device at the same time. One, unless a stage whose workers are independent (the row shards of the
+// MoE group) asks for more through optiq_engine_set_device_workers while no call is in flight; the workspace of a call is that
+// share of the device. A call that is already inside (the same thread) does not take a second slot.
+static std::atomic<int> & oq_device_workers() { static std::atomic<int> w{1}; return w; }
+class oq_device_guard {
+    struct slots { std::mutex mu; std::condition_variable cv; int used = 0; };
+    static slots & of(int device) { static slots s[16]; return s[std::max(0, std::min(device, 15))]; }
+    static int & depth(int device) { static thread_local int d[16]; return d[std::max(0, std::min(device, 15))]; }
+    int device;
+public:
+    explicit oq_device_guard(int dev) : device(dev) {
+        if (depth(device)++) return;
+        slots & s = of(device);
+        std::unique_lock<std::mutex> lk(s.mu);
+        s.cv.wait(lk, [&] { return s.used < oq_device_workers().load(); });
+        ++s.used;
+    }
+    oq_device_guard(const oq_device_guard &) = delete;
+    oq_device_guard & operator=(const oq_device_guard &) = delete;
+    ~oq_device_guard() {
+        if (--depth(device)) return;
+        slots & s = of(device);
+        { std::lock_guard<std::mutex> lk(s.mu); --s.used; }
+        s.cv.notify_one();
+    }
+};
 
 // A large host matrix (the activations of a stage) registered with the driver, so the DMA engine reads it in place: no staging
 // copy on the CPU, and the full PCIe rate (24 GiB/s per GPU on a Gen4 x16 slot, against 9-11 GiB/s through the staging slots,

@@ -1353,7 +1353,7 @@ static int gemm_source(oq_activation_tiles * tiles, const float * dA, int64_t T,
     });
 }
 
-static size_t workspace_bytes(size_t reusable = 0) {
+static size_t workspace_bytes(size_t reusable = 0, bool per_worker = true) {
     size_t free = 0, total = 0;
     if (cudaMemGetInfo(&free, &total) != cudaSuccess) return 0;
     int device = 0; cudaGetDevice(&device);
@@ -1366,16 +1366,17 @@ static size_t workspace_bytes(size_t reusable = 0) {
     }
     free = std::min(total, free + reusable);
     const size_t reserve = size_t(512) << 20;
-    const size_t available = size_t(double(free > reserve ? free - reserve : free / 2) * oq_vram_scale);
+    const size_t share = per_worker ? size_t(std::max(1, oq_device_workers().load())) : 1;
+    const size_t available = size_t(double(free > reserve ? free - reserve : free / 2) * oq_vram_scale) / share;
     return std::min(available, oq_env_mb("OPTIQ_VRAM_MB", available));
 }
 
 extern "C" int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows) {
-    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(device));
+    oq_device_guard lock(device);
     if (tokens <= 0 || rows <= 0 || cudaSetDevice(device) != cudaSuccess) return 0;
     // One error group is resident while the members go through the engine, which needs room of its own (a quarter of the
     // budget, at least 2 GiB, at most half): the rows of this device that fit next to it
-    const size_t avail = workspace_bytes();
+    const size_t avail = workspace_bytes(0, false);      // the group rows of the whole device; the workers share the engine's room
     const size_t reserve = std::min(avail / 2, std::max(avail / 4, size_t(2) << 30));
     return std::min<int64_t>(rows, (avail - reserve) / (size_t(tokens) * sizeof(float)));
 }
@@ -1420,7 +1421,7 @@ static int shrink_gram(float * dG, int64_t T, int n, int64_t TO, bool verbose, E
 }
 
 extern "C" int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, float * D, int device) {
-    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(device));
+    oq_device_guard lock(device);
     oq_cuda_allocations allocations;
     if (!A || !E || !D || T <= 0 || T > INT_MAX || n <= 0 || R <= 0 || R > INT_MAX) return -2;
     CK(cudaSetDevice(device)); pool_setup(device);
@@ -1488,7 +1489,7 @@ extern "C" void optiq_group_free(optiq_group * g) {
 extern "C" int optiq_group_add(optiq_group * g, const float * A, int64_t T, int n, const float * E, int64_t R, const float * c,
                                const int32_t * tok, float alpha) {
     if (!g || !A || !E || R != g->R || T <= 0 || T > INT_MAX || n <= 0) return -2;
-    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(g->device));
+    oq_device_guard lock(g->device);
     oq_cuda_allocations allocations;
     CK(cudaSetDevice(g->device));
     const size_t requested = oq_env_mb("OPTIQ_TILE_MB", size_t(32) << 20);
@@ -1537,7 +1538,7 @@ __global__ void k_group_stats(const float * G, int64_t TA, double * sum2, float 
 
 extern "C" int optiq_group_row_stats(optiq_group * g, double * sum2, double * max_abs) {
     if (!g) return -2;
-    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(g->device));
+    oq_device_guard lock(g->device);
     oq_cuda_allocations allocations;
     CK(cudaSetDevice(g->device));
     double * ds;
@@ -1566,6 +1567,8 @@ struct shared_a {
 };
 static thread_local shared_a g_sh;
 
+extern "C" void optiq_engine_set_device_workers(int workers) { oq_device_workers() = std::max(1, std::min(workers, 16)); }
+
 extern "C" void optiq_engine_release(void) {
     if (g_sh.dev >= 0) cudaSetDevice(g_sh.dev);
     dfree(g_sh.dA); dfree(g_sh.dG);
@@ -1576,7 +1579,7 @@ extern "C" void optiq_engine_release(void) {
 
 static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report * rep) {
     if (!sl || !blocks || !rep || !sl->A || !sl->x || sl->n <= 0 || sl->T <= 0 || sl->nrow <= 0 || sl->nrow > INT_MAX || sl->T > INT_MAX) return -2;
-    std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(sl->device));
+    oq_device_guard lock(sl->device);
     oq_cuda_allocations allocations;
     struct shared_cleanup {
         bool success = false;

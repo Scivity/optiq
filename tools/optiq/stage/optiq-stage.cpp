@@ -694,7 +694,12 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
     std::vector<int64_t> cap(nd);
     int64_t cap_sum = 0, cap_min = R;
     for (int64_t i = 0; i < nd; ++i) { cap[i] = optiq_group_row_capacity(devs[i], TA, R); cap_sum += cap[i]; cap_min = std::min(cap_min, cap[i]); }
-    const size_t min_shards = getenv("OPTIQ_SHARDS") ? (size_t) std::max(1, atoi(getenv("OPTIQ_SHARDS"))) : 1;
+    // OPTIQ_GROUP_WORKERS shards per device run at the same time (rows of the output do not depend on each other; one engine call
+    // is a chain of small kernels that keeps a GPU about half busy, so several of them fill it). The shards are the rows cut in
+    // that many parts per device
+    const int workers = getenv("OPTIQ_GROUP_WORKERS") ? std::max(1, std::min(16, atoi(getenv("OPTIQ_GROUP_WORKERS")))) : 3;
+    const size_t min_shards = std::max<size_t>(getenv("OPTIQ_SHARDS") ? (size_t) std::max(1, atoi(getenv("OPTIQ_SHARDS"))) : 1,
+                                               (size_t) std::min<int64_t>(R, (int64_t) nd * workers));
     int64_t S;
     std::vector<int64_t> bound;                       // the rows of shard si are bound[si] .. bound[si + 1]
     if (cap_min >= (R + nd - 1) / nd && min_shards <= (size_t) nd) {
@@ -891,16 +896,21 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
         gD_owner.reset();
         optiq_engine_release();
     };
+    // S is a multiple of the number of devices; thread j takes the shards j, j + T, ... of its device (T threads: the devices
+    // times the workers)
+    const int64_t nthreads = std::min<int64_t>(S, nd * workers);
+    optiq_engine_set_device_workers((int) std::max<int64_t>(1, nthreads / nd));
     std::vector<std::thread> th;
-    for (size_t d = 0; d < devs.size(); ++d) th.emplace_back([&, d] {
+    for (int64_t j = 0; j < nthreads; ++j) th.emplace_back([&, j] {
         try {
-            for (int64_t si = int64_t(d); si < S && !failed; si += int64_t(devs.size())) shard(si);
+            for (int64_t si = j; si < S && !failed; si += nthreads) shard(si);
         } catch (const std::exception & e) {
             fprintf(stderr, "group worker: %s\n", e.what()); failed = true;
         } catch (...) { fprintf(stderr, "group worker failed\n"); failed = true; }
         optiq_engine_release();
     });
     for (auto & t : th) t.join();
+    optiq_engine_set_device_workers(1);
     if (failed) return 1;
     group_progress.finish();
     for (int sweep = 0; sweep < 2; ++sweep) {

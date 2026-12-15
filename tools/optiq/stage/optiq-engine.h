@@ -51,6 +51,10 @@ typedef struct {
 
 int optiq_engine_run(const optiq_slice * slice, void * blocks, optiq_report * rep);
 
+// how many calls may run on one device at once (default 1: one at a time). A stage whose workers do not depend on each other
+// raises it while no call is in flight; each call then takes that share of the free device memory as its workspace
+void optiq_engine_set_device_workers(int workers);
+
 // frees the per-thread device state kept for share_id; call when a worker thread is done
 void optiq_engine_release(void);
 
