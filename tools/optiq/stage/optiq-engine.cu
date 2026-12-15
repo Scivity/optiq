@@ -1879,6 +1879,10 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     //      batches verified on the exact J with a line search over the share of moves)
     rep->j_iters = 0;
     optiq_progress tail_progress(progress_prefix + "tail J search", 0, show_progress);
+    // OPTIQ_SEQ_SEARCH=1: the line search one probe after the other, as it was (for comparison); otherwise the probes of a group
+    // are evaluated in one pass over A
+    const bool seq_search = getenv("OPTIQ_SEQ_SEARCH") != nullptr;
+    bool a2_ready = false;                                 // A squared of a resident A does not change from one iteration to the next
     for (int it = 0; it < 64; ++it) {
         std::vector<int> brk;
         for (int64_t r = 0; r < R; ++r) if (broken(hB[r])) brk.push_back((int) r);
@@ -1901,7 +1905,8 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             for (int k = 0; k < bc; ++k) lo[k] = hB[brk[b0 + k]];
             CK(cudaMemcpy(dlo, lo.data(), bc * sizeof(robj), cudaMemcpyHostToDevice));
             if (each_A([&](const float * A, int64_t first, int64_t count) -> int {
-                k_square<<<nblk(count * n), 256>>>(A, dA2, count * n);
+                if (streamed || !a2_ready) k_square<<<nblk(count * n), 256>>>(A, dA2, count * n);
+                if (!streamed) a2_ready = true;
                 dim3 grid(unsigned(std::min<int64_t>((count + 255) / 256, 2048)), unsigned(bc));
                 k_tilt_weights<<<grid, 256>>>(dD, count, TO, dlo, dW1, dW2, T, first);
                 if (dc) {
@@ -1921,22 +1926,85 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         std::vector<float> thr(nr, 0.0f);
         std::vector<char> done(nr, 0);
         bool any = false;
-        for (int tr = 0; tr < 16; ++tr) {
-            if (load_best()) return -1;
-            CK(cudaMemcpy(dthr, thr.data(), nr * 4, cudaMemcpyHostToDevice));
-            k_j_moves<<<gm, 256>>>(drows, nr, n, F, dGJ, dHJ, dthr, dmaxg, dq, dls, dd);
-            if (eval_rows(brk)) return -1;
-            std::vector<int> keep;
-            bool pending = false;
-            for (int k = 0; k < nr; ++k) {
-                if (done[k]) continue;
-                const int r = brk[k];
-                if (better(hO[r], hB[r])) { hB[r] = hO[r]; keep.push_back(r); done[k] = 1; any = true; }
-                else { thr[k] = 1.0f - 0.5f * (1.0f - thr[k]); pending = pending || thr[k] < 1.0f - 1.0f / 4096; }
+        if (seq_search) {
+            for (int tr = 0; tr < 16; ++tr) {
+                if (load_best()) return -1;
+                CK(cudaMemcpy(dthr, thr.data(), nr * 4, cudaMemcpyHostToDevice));
+                k_j_moves<<<gm, 256>>>(drows, nr, n, F, dGJ, dHJ, dthr, dmaxg, dq, dls, dd);
+                if (eval_rows(brk)) return -1;
+                std::vector<int> keep;
+                bool pending = false;
+                for (int k = 0; k < nr; ++k) {
+                    if (done[k]) continue;
+                    const int r = brk[k];
+                    if (better(hO[r], hB[r])) { hB[r] = hO[r]; keep.push_back(r); done[k] = 1; any = true; }
+                    else { thr[k] = 1.0f - 0.5f * (1.0f - thr[k]); pending = pending || thr[k] < 1.0f - 1.0f / 4096; }
+                }
+                if (copy_to_best(keep)) return -1;
+                ++rep->j_iters;
+                if (!pending) break;
             }
-            if (copy_to_best(keep)) return -1;
-            ++rep->j_iters;
-            if (!pending) break;
+        } else {
+            // The probes of the line search depend only on the best state and on their own threshold (0, 1/2, 3/4, ... up to
+            // 1 - 1/4096: twelve of them), never on the other probes, so a group of them is made one after the other (the
+            // moves are cheap), their errors are stacked, and one pass over A gives the objective of all of them: the old
+            // way read A once per probe to evaluate a few rows. The first probe that is better wins, as before.
+            constexpr int NCMAX = 12;
+            float thr_c[NCMAX + 1];
+            thr_c[0] = 0.0f;
+            for (int c = 0; c < NCMAX; ++c) thr_c[c + 1] = 1.0f - 0.5f * (1.0f - thr_c[c]);
+            const size_t e_cap = std::min<size_t>(size_t(512) << 20, budget / 8);
+            const int ncg = int(std::min<size_t>(6, std::max<size_t>(1, e_cap / (size_t(nr) * n * 4))));
+            float * dEc = nullptr; int * dmapc = nullptr;
+            DA(dEc, size_t(ncg) * nr * n * 4); DA(dmapc, size_t(ncg) * nr * 4);
+            {
+                std::vector<int> mp(size_t(ncg) * nr);
+                for (int c = 0; c < ncg; ++c) for (int k = 0; k < nr; ++k) mp[size_t(c) * nr + k] = brk[k];
+                CK(cudaMemcpy(dmapc, mp.data(), mp.size() * 4, cudaMemcpyHostToDevice));
+            }
+            std::vector<robj> hOc(size_t(ncg) * nr);
+            std::vector<int> chosen(nr, -1), keep;
+            auto pending = [&]() { for (int k = 0; k < nr; ++k) if (chosen[k] < 0) return true; return false; };
+            for (int c0 = 0; c0 < NCMAX && pending(); c0 += ncg) {
+                const int cn = std::min(ncg, NCMAX - c0);
+                for (int cc = 0; cc < cn; ++cc) {
+                    if (load_best()) return -1;
+                    std::vector<float> uni(nr, thr_c[c0 + cc]);
+                    CK(cudaMemcpy(dthr, uni.data(), nr * 4, cudaMemcpyHostToDevice));
+                    k_j_moves<<<gm, 256>>>(drows, nr, n, F, dGJ, dHJ, dthr, dmaxg, dq, dls, dd);
+                    k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
+                    k_gather_rows<<<nblk(int64_t(nr) * n), 256>>>(dEc + size_t(cc) * nr * n, dE, drows, nr, n);
+                }
+                const int64_t total_rows = int64_t(cn) * nr;
+                for (int64_t s0 = 0; s0 < total_rows; s0 += RC) {
+                    const int64_t rc = std::min<int64_t>(RC, total_rows - s0);
+                    if (compute_D(dEc + size_t(s0) * n, rc, dD, T)) return -1;
+                    if (dc || grp) k_finish<<<nblk(rc * T), 256>>>(dD, T, rc, dc, Gd, dtok, TO, dmapc + s0, 0);
+                    objective(0, rc, dmapc + s0, dOl, dt);
+                    std::vector<robj> ol(rc);
+                    CK(cudaMemcpy(ol.data(), dOl, rc * sizeof(robj), cudaMemcpyDeviceToHost));
+                    for (int64_t k = 0; k < rc; ++k) hOc[size_t(s0 + k)] = ol[k];
+                }
+                CK(cudaGetLastError());
+                for (int k = 0; k < nr; ++k) {
+                    if (chosen[k] >= 0) continue;
+                    const int r = brk[k];
+                    for (int cc = 0; cc < cn; ++cc) {
+                        const robj & o = hOc[size_t(cc) * nr + k];
+                        if (better(o, hB[r])) { hB[r] = o; chosen[k] = c0 + cc; keep.push_back(r); any = true; break; }
+                    }
+                }
+                rep->j_iters += cn;
+            }
+            if (!keep.empty()) {                     // the state of the winning probes: the same moves with their thresholds
+                std::vector<float> fin(nr, 0.0f);
+                for (int k = 0; k < nr; ++k) if (chosen[k] >= 0) fin[k] = thr_c[chosen[k]];
+                if (load_best()) return -1;
+                CK(cudaMemcpy(dthr, fin.data(), nr * 4, cudaMemcpyHostToDevice));
+                k_j_moves<<<gm, 256>>>(drows, nr, n, F, dGJ, dHJ, dthr, dmaxg, dq, dls, dd);
+                if (copy_to_best(keep)) return -1;
+            }
+            dfree(dEc); dfree(dmapc);
         }
         dfree(dGJ); dfree(dHJ); dfree(dW1); dfree(dW2); dfree(dlo);
         if (!any) break;
