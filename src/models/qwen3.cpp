@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -57,6 +58,11 @@ std::unique_ptr<llm_graph_context> llama_model_qwen3::build_arch_graph(const llm
 llama_model_qwen3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_backbone();
 
+    // a graph cut to a layer range (OptiQ) ends at the stream of its last layer
+    if (optiq_cut::from_env().active()) {
+        return;
+    }
+
     // lm_head
     cur = build_lora_mm(model.output, cur);
 
@@ -82,7 +88,10 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    const optiq_cut cut = optiq_cut::from_env();
+    inpL = cut.enter(ctx0, inpL);
+
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -145,6 +154,9 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
         // input for next layer
         inpL = cur;
+    }
+    if (cut.leave(gf, res, inpL)) {
+        return inpL;
     }
     cur = inpL;
 

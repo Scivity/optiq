@@ -1,8 +1,8 @@
-// qwen35, qwen35moe (Qwen3.5, Qwen3.6): gated delta net layers and full attention layers, dense FFN or MoE with a gated
-// shared expert. One table serves both: a layer skips what it does not have (fused or separate projections, dense or
+// qwen3 (dense, full attention only), qwen35, qwen35moe (Qwen3.5, Qwen3.6): gated delta net layers and full attention layers,
+// dense FFN or MoE with a gated shared expert. One table serves all: a layer skips what it does not have (fused or separate projections, dense or
 // MoE feed-forward)
 static const optiq_arch optiq_arch_qwen35 = {
-    { "qwen35", "qwen35moe" },
+    { "qwen3", "qwen35", "qwen35moe" },
     "l_out",
     "optiq_in",
     "ffn_moe_weighted",

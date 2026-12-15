@@ -293,7 +293,7 @@ after the loop); with the variables unset nothing changes.
 | architecture (`general.architecture`) | models | stages (graph order) |
 |---|---|---|
 | `qwen4exp` | Qwen3.8 / Qwen4 | `hc_attn_down_inject`; `hc_attn_up`; `attn_qkv_gate`, `ssm_beta_alpha`; `ssm_out`; `hc_ffn_down_inject`; `hc_ffn_up`; gate and up of the experts and the shared expert; **group** (`ffn_down_exps`, `ffn_down_shexp`) |
-| `qwen35`, `qwen35moe` | Qwen3.5, Qwen3.6 | qkv / z / beta / alpha (gated delta net) or q / k / v (attention); `ssm_out`, `attn_output`; gate and up (dense, experts, shared expert); `ffn_down`; **group** |
+| `qwen3`, `qwen35`, `qwen35moe` | Qwen3 (dense), Qwen3.5, Qwen3.6 | qkv / z / beta / alpha (gated delta net) or q / k / v (attention); `ssm_out`, `attn_output`; gate and up (dense, experts, shared expert); `ffn_down`; **group** |
 | `nemotron_h`, `nemotron_h_moe` | Nemotron 3 Nano, Nemotron 3.5 | `ssm_in`, attention q / k / v, `ffn_up`, `ffn_latent_down`, `ffn_up_shexp`; `ssm_out`, `attn_output`, `ffn_down`, `ffn_up_exps`; **group** (`ffn_down_exps`, `ffn_down_shexp`); `ffn_latent_up` |
 | `inkling2`, `inkling2_loop` | Inkling 2 (Mini is a looped model) | q, k, v, relative-position, sink and gate projections, K / V convolution projections; `attn_output`; `ffn_gate_up_exps`; **group** (`ffn_down_exps`) |
 | `lfm2`, `lfm2moe`, `lfm3` | Liquid LFM2, LFM2.5, LFM3 | short convolution `in_proj` or attention q / k / v (and the head gate `attn_gate` of `lfm3`); `shortconv.out_proj`, `attn_output`; gate and up (dense, experts); `ffn_down`; **group** (`ffn_down_exps`, no shared expert) |
@@ -770,7 +770,7 @@ unset every tool runs the full graph.
 
 ## Changes against upstream llama.cpp
 
-- `src/models/optiq-cut.h` and the graph builders `qwen35`, `qwen35moe`, `nemotron-h`, `gemma4`: the `QS_START` /
+- `src/models/optiq-cut.h` and the graph builders `qwen3`, `qwen35`, `qwen35moe`, `nemotron-h`, `gemma4`: the `QS_START` /
   `QS_STOP` layer cut. `qwen4exp.cpp` has its own cut; its PLE embedding is built only if the PLE layer is in the range.
 - `src/llama-quant.cpp`, `tools/quantize`, `include/llama.h`: `--recipe`, `--recipe-out` and `--optiq-dir` of `llama-quantize`
   (recipe in YAML, the recipe of a dry run or a real run, the rows of OptiQ taken as they are; the shards of `--keep-split`
