@@ -635,6 +635,9 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_WORKERS` | worker threads per device for experts (default 4) |
 | `OPTIQ_SHARDS` | stage 8: at least this many row shards (default: one per device; more are made when the rows do not fit) |
 | `OPTIQ_AHEAD` | stage 8: members gathered on the CPU ahead of the device, per GPU (default 4; each holds the input rows of one expert, up to 1.5 GiB) |
+| `OPTIQ_GROUP_WORKERS` | stage 8: row shards of the MoE group that run at the same time on a device (default 2; 1 is one shard per device and one engine call at a time, as before; every shard gathers and uploads its own copy of a member, so the build of the group takes longer). No speedup was measured with it on 2 x RTX 4080 |
+| `OPTIQ_SEQ_SEARCH` | phase 1 line search: set, the probes are evaluated one at a time (the older path, for comparison) instead of in groups over one pass of A |
+| `IMATRIX_CPU` | `llama-imatrix`: set, the sums of every tensor are taken on the host, not on the device |
 | `OPTIQ_RAM_MB` | RAM budget for dumps and carried streams (default 75% of what is available; 0: everything in file mappings) |
 | `OPTIQ_RAM_RESERVE_MB` | memory that is never handed out (default the larger of 8 GiB and a twelfth of the memory) |
 | `OPTIQ_RAM_CEILING_MB` | ceiling of the resident memory of the process (default 80% of the memory the machine reports) |
@@ -765,12 +768,14 @@ llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --ch
 
 | path | contents |
 |---|---|
-| `ggml/`, `src/`, `common/`, `vendor/`, … | trimmed llama.cpp: ggml (core, CPU, CUDA), libllama, common, vendor; `quantize`, `imatrix`, `perplexity`, `gguf-split` |
+| `ggml/`, `src/`, `common/`, `vendor/`, … | trimmed llama.cpp: ggml (core, CPU, CUDA), libllama, common, vendor; the tools `quantize`, `imatrix`, `perplexity`, `gguf-split`, `llama-bench`, `mtmd` (multimodal) and `server` (`llama-server`, with its chat UI in `ui/`) |
 | `tools/optiq/stage` | `optiq-engine.cu` (the GPU search), `optiq-fmt.h` (K-quant block layouts), `optiq-stage.cpp` (per-stage driver, output groups, prefetch), `optiq-fmt-test` |
 | `tools/optiq/layer` | `optiq-layer`: capture, stage order, carried stream, swap into the model |
 | `tools/optiq/recipe` | `recipe-yaml.h`: the YAML recipe, read by `llama-quantize` and `optiq-layer`; `gguf-to-recipe.py`: the recipe of an already quantized GGUF |
 | `recipes` | sample recipes (the stock `Q4_K_M` of two LFM models, the exact `UD-Q4_K_XL` of LFM2.5-8B-A1B) |
-| `tools/optiq/arch` | one folder per architecture (`qwen4exp`, `qwen35`, `nemotron_h`, `lfm`, `gemma4`) with its stage table and graph nodes; `registry.cpp` lists them |
+| `tools/optiq/arch` | one folder per architecture (`qwen4exp`, `qwen35`, which serves `qwen3` too, `nemotron_h`, `lfm`, `gemma4`, `inkling2`) with its stage table and graph nodes; `registry.cpp` lists them |
+| `tools/optiq/quality` | `optiq-quality`: how far a quantized model is from its reference (TV, CVaR, LDD); `prompts.txt`, the 150 chat prompts built into it |
+| `docs` | [optiq-quality.md](docs/optiq-quality.md) |
 | `tools/optiq/layer-sweep`, `layer-sens`, `err-dump`, `act-stats` | analysis: per-layer type selection with a carried stream, KLD sensitivity of a layer to output noise, element-wise error dumps, activation statistics |
 
 `optiq-layer` cuts the graph with `QS_START` / `QS_STOP` through `src/models/optiq-cut.h`, wired into the graph builders
@@ -784,6 +789,9 @@ unset every tool runs the full graph.
 - `src/llama-quant.cpp`, `tools/quantize`, `include/llama.h`: `--recipe`, `--recipe-out` and `--optiq-dir` of `llama-quantize`
   (recipe in YAML, the recipe of a dry run or a real run, the rows of OptiQ taken as they are; the shards of `--keep-split`
   and everything else are the vanilla code). `ggml/src/gguf.cpp` gets `gguf_set_tensor_ne0` and `llama-model-loader.cpp` accepts rows padded to whole blocks.
+- `tools/imatrix/imatrix.cpp`: the sums of $`x^2`$ and $`x`$ per expert and channel are taken on the device that holds the input of the matmul (`IMATRIX_CPU=1`: the host path).
+- `tools/perplexity`: `OPTIQ_SWAP_DIR` and `OPTIQ_SWAP_TYPE` put rows of OptiQ into the loaded model (see *Evaluating the result*).
+- `ggml/src/ggml-cuda/common.cuh`, `gated-delta-net-mma.cu`: the bf16 hi/lo split of an fp32 value (`ggml_cuda_bf16_split`, `ggml_cuda_bf16_split2`, `ggml_cuda_bf16_join`) is shared; the gated delta net kernel uses it in place of its own copies.
 - `src/llama-context.cpp`: a graph that an eval callback stopped on purpose (`GGML_STATUS_ABORTED`) is no longer logged as an
   error or a warning.
 - `src/llama-model.cpp`, `src/llama-model.h`: the cache slots of a looped model (`layer_of_weights`,
@@ -804,9 +812,11 @@ These relax checks for the analysis tools and are not meant for upstream.
 - Batched decode (`--ol-par 4`) against one sequence per decode: $`\kappa_2`$ of layer 1 equal to about $`10^{-3}`$.
 - Stage results unchanged to the digits quoted above after every speed change.
 - Every architecture runs through the layer driver end to end on a real model, all stages in graph order, and the rows
-  load back into `llama-perplexity` through `OPTIQ_SWAP_DIR`: Qwen3.8 (layer 0), Qwen3.5-4B and 9B (layers 0-3),
+  load back into `llama-perplexity` through `OPTIQ_SWAP_DIR`: Qwen3 0.6B (layer 0), Qwen3.8 (layer 0), Qwen3.5-4B and 9B (layers 0-3),
   Qwen3.5-35B-A3B (0-3), Nemotron 3 Nano 4B with padded rows (0-5), Nemotron 3.5 Lightning 30B-A3B (0-4), Gemma 4 E2B with
   shared KV (13-17), Gemma 4 26B-A4B (0-2) and Inkling 2 Mini, a looped model (5-8). The LFM models were run whole,
   all layers, with the export.
+
+- `optiq-quality`: bf16 against its own reference is the floor of the measurement (TV 0.009 %, LDD 0.009 x, no flipped token); no token changed at any of the 8448 positions with LDD below 1 (Qwen3-0.6B, bf16 and Q8_0 to IQ2_M); the reference made of the states and the output matrix gives the same TV as all the logits it replaces (5.2131 % for Q4_K_M both ways).
 
 Upstream llama.cpp is MIT licensed (`LICENSE`); the OptiQ code follows it.

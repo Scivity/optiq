@@ -697,7 +697,7 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
     // OPTIQ_GROUP_WORKERS shards per device run at the same time (rows of the output do not depend on each other; one engine call
     // is a chain of small kernels that keeps a GPU about half busy, so several of them fill it). The shards are the rows cut in
     // that many parts per device
-    const int workers = getenv("OPTIQ_GROUP_WORKERS") ? std::max(1, std::min(16, atoi(getenv("OPTIQ_GROUP_WORKERS")))) : 3;
+    const int workers = getenv("OPTIQ_GROUP_WORKERS") ? std::max(1, std::min(16, atoi(getenv("OPTIQ_GROUP_WORKERS")))) : 2;
     const size_t min_shards = std::max<size_t>(getenv("OPTIQ_SHARDS") ? (size_t) std::max(1, atoi(getenv("OPTIQ_SHARDS"))) : 1,
                                                (size_t) std::min<int64_t>(R, (int64_t) nd * workers));
     int64_t S;
