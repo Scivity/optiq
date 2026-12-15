@@ -3476,7 +3476,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     if (params->recipe_out) {
         std::ofstream rf(params->recipe_out);
         if (!rf) { throw std::runtime_error(format("cannot write the recipe %s", params->recipe_out)); }
-        rf << "# OptiQ recipe: the type and the method of every tensor (method: optiq = the OptiQ search, K types only;\n"
+        rf << "# OptiQ recipe: the type and the method of every tensor (method: optiq = the OptiQ search, the K types and q4_0 ... q8_0;\n"
            << "# plain = ggml quantization; keep = the tensor stays as it is)\n"
            << "version: 1\ndefault_type: " << ggml_type_name(default_type) << "\ntensors:\n";
         for (size_t i = 0; i < tensors.size(); ++i) {

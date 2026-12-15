@@ -369,7 +369,8 @@ static int main_impl(int argc, char ** argv) {
         };
         if (!rc.default_type.empty()) {
             const int t = type_by_name(rc.default_type);
-            if (t >= 0 && is_k(t)) qtype = (ggml_type) t;
+            if (t >= 0 && is_k(t)) { qtype = (ggml_type) t; }
+            else { LOG_WRN("recipe: default_type %s is not a type the search does; the tensors that name no type get %s\n", rc.default_type.c_str(), ggml_type_name(qtype)); }
         }
         for (const recipe_entry & e : rc.tensors) {
             const int t = type_by_name(e.type);
@@ -378,6 +379,14 @@ static int main_impl(int argc, char ** argv) {
                 return 1;
             }
             const std::string method = e.method.empty() ? (is_k(t) ? "optiq" : "plain") : e.method;
+            if (method != "optiq" && method != "plain" && method != "keep") {
+                fprintf(stderr, "recipe: unknown method '%s' for %s (optiq, plain or keep)\n", method.c_str(), e.name.c_str());
+                return 1;
+            }
+            if (method == "optiq" && !is_k(t)) {
+                // the search needs the codes and the multipliers of the format (K types and q4_0 ... q8_0); an IQ type is an index into a codebook
+                LOG_WRN("recipe: %s is %s, which the search does not do (K types and q4_0 ... q8_0); it is left to the vanilla quantizer\n", e.name.c_str(), e.type.c_str());
+            }
             if (method == "optiq" && is_k(t)) {
                 recipe_types[e.name] = t;
             } else {

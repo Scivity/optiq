@@ -10,7 +10,7 @@
 //       - name: blk.0.ffn_down.weight
 //         type: q6_K
 //
-// `type` is a ggml type name (q2_K .. q6_K, q8_0, iq3_xxs, ...); `method` is optiq (the OptiQ search; K types only), plain (ggml
+// `type` is a ggml type name (q2_K .. q6_K, q8_0, iq3_xxs, ...); `method` is optiq (the OptiQ search; the K types and q4_0 ... q8_0, not the IQ types), plain (ggml
 // quantization, with the imatrix if there is one) or keep (the tensor stays as it is). Without a method a K type is optiq and
 // any other type plain. Only this subset of YAML is read: `key: value` lines at the top, a list under `tensors:` whose items
 // are flow maps `{a: b, c: d}` or block maps, `#` comments. The file llama-quantize writes with --recipe-out is in this form.
