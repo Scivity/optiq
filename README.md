@@ -5,6 +5,19 @@ activations, and does it directly on the structure of the ggml K-quants (codes, 
 super-block scales). It is a GPU search, not a closed-form rounding rule: every candidate move is scored on the exact
 empirical distribution of the output error over a sample set of tokens.
 
+> [!IMPORTANT]
+> **If a tensor takes long to "heal", stop the run, give that tensor more bits in that layer, and resume.** The log shows it: a
+> stage or the MoE group stays on one tensor for many minutes, and the number of broken rows hardly moves between the passes
+> (`member broken rows 7838 -> 7835` in the second sweep of the group, which took 1438 s; the first took 1550 s, 10183 -> 10112,
+> mean kappa2 1e-3 against 1e-5 in a healthy layer). A row is broken at the start when the type of the tensor cannot keep some
+> token under the bound of the tail, which happens where a layer has outlier activations. The search cannot create precision that
+> the format does not have, and it may go on for more than an hour without a change in the result (a healthy layer takes about
+> five minutes). What to do: stop the run (the rows of the finished layers are on disk), raise the type of that tensor in that
+> layer in the recipe (`ffn_down_exps` q6_K to q8_0 costs 62 MiB in a layer of Qwen4-35B-A3B; `ffn_gate_exps` and `ffn_up_exps` q5_K
+> to q6_K, 34 MiB each), move the rows of that layer and of the later ones out of the output directory so that rows of the old type
+> are not mixed with the new ones, and take the run up again with `--ol-from N --ol-load-rows <dir> --ol-recipe <edited recipe>`
+> (see [Build and usage](#build-and-usage)). Use the same recipe for the export.
+
 The tree is a trimmed llama.cpp (upstream commit `8e821c7`, CPU and CUDA backends only) plus the OptiQ tools in
 `tools/optiq`. The engine only needs a weight matrix, the inputs of its matmul and, for MoE, the routing; what is specific
 to a model family (its stages, the nodes of its graph, the layer cut) is a small per-architecture entry, see
