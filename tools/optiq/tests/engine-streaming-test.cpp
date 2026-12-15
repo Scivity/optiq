@@ -145,6 +145,14 @@ static void group_test(std::mt19937 & rng) {
     printf("group: noncontiguous routing, missing tokens, fixed rest and group restoration OK; k2 %.9g / %.9g\n", reports[0].k2, reports[1].k2);
 }
 
+// A call that fails for want of device memory is run again with half of the workspace; the rows it makes are the same.
+static void retry_test(std::mt19937 & rng) {
+    setenv("OPTIQ_TEST_OOM_ATTEMPTS", "2", 1);
+    slice_test(rng, 512, 2479, GGML_TYPE_Q4_K, OQ_Q4_K, false, false);
+    unsetenv("OPTIQ_TEST_OOM_ATTEMPTS");
+    printf("retry: two simulated out-of-memory failures, the third attempt ran with a quarter of the workspace, same rows OK\n");
+}
+
 static void failure_cleanup_test() {
     setenv("OPTIQ_STREAM", "0", 1);
     std::vector<float> x(512, 1.0f);
@@ -160,6 +168,7 @@ static void failure_cleanup_test() {
         cudaGetLastError(); optiq_engine_release(); optiq_engine_trim();
     }
     size_t after = 0; cudaMemGetInfo(&after, &total);
+    if (after + (size_t(2) << 20) < before) fprintf(stderr, "free bytes before %zu, after %zu (%.1f MiB lost)\n", before, after, double(before - after) / (1 << 20));
     check(after + (size_t(2) << 20) >= before, "GPU memory leaked on failed allocation");
     printf("failure cleanup: three partial-allocation failures, free bytes %zu -> %zu OK\n", before, after);
 }
@@ -172,7 +181,14 @@ int main() {
         slice_test(rng, 512, 2479, GGML_TYPE_Q4_K, OQ_Q4_K, false, false);
         slice_test(rng, 512, 2479, GGML_TYPE_Q2_K, OQ_Q2_K, true, false);
         slice_test(rng, 1024, 613, GGML_TYPE_Q4_K, OQ_Q4_K, false, true);
-        slice_test(rng, 8192, 259, GGML_TYPE_Q8_0, OQ_Q8_0, false, false);
+        retry_test(rng);
+        {   // the descent of a row of 8192 weights needs more than 48 KB of shared memory per block (not every GPU has it)
+            int dev = 0, optin = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            if (optin >= 64 * 1024) slice_test(rng, 8192, 259, GGML_TYPE_Q8_0, OQ_Q8_0, false, false);
+            else printf("slice n=8192: skipped, this GPU has %d KB of shared memory per block\n", optin / 1024);
+        }
         slice_test(rng, 256, 10001, GGML_TYPE_Q4_K, OQ_Q4_K, false, false, 64, true);
         group_test(rng);
         failure_cleanup_test();

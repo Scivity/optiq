@@ -35,13 +35,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <memory>
 #include "optiq-cuda-memory.cuh"
 #include "optiq-progress.h"
 
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "optiq-engine %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); return -1; } } while (0)
-#define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__, __LINE__, (int) s_); return -1; } } while (0)
+// Set by a call that failed for want of device memory (the retry in optiq_engine_run looks at it), and the share of the workspace
+// that a retry is allowed to take.
+static thread_local bool   oq_oom = false;
+static thread_local double oq_vram_scale = 1.0;
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { if (e_ == cudaErrorMemoryAllocation) oq_oom = true; fprintf(stderr, "optiq-engine %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); return -1; } } while (0)
+#define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { if (s_ == CUBLAS_STATUS_ALLOC_FAILED) oq_oom = true; fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__, __LINE__, (int) s_); return -1; } } while (0)
 #define DA(p, bytes) CK(dalloc(&(p), (size_t) (bytes)))
 
 static const int QKMAX = 256;                 // the largest block of one fp16 scale; QK of a format is F.qk (256, or 32 for the legacy types)
@@ -1361,7 +1366,7 @@ static size_t workspace_bytes(size_t reusable = 0) {
     }
     free = std::min(total, free + reusable);
     const size_t reserve = size_t(512) << 20;
-    const size_t available = free > reserve ? free - reserve : free / 2;
+    const size_t available = size_t(double(free > reserve ? free - reserve : free / 2) * oq_vram_scale);
     return std::min(available, oq_env_mb("OPTIQ_VRAM_MB", available));
 }
 
@@ -1446,12 +1451,28 @@ extern "C" int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, 
 
 // ---------------------------------------------------------------- output group
 
+// Hand the unused memory of the stream-ordered pool of a device back to the driver.
+static void oq_trim_device(int device) {
+    int original = 0; cudaGetDevice(&original);
+    if (cudaSetDevice(device) == cudaSuccess) {
+        cudaStreamSynchronize(cudaStreamPerThread);
+        cudaMemPool_t pool;
+        if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) cudaMemPoolTrimTo(pool, 0);
+    }
+    cudaSetDevice(original);
+}
+
 extern "C" optiq_group * optiq_group_create(int device, int64_t R, int64_t TA) {
     if (R <= 0 || R > INT_MAX || TA <= 0 || TA > INT_MAX || size_t(R) > SIZE_MAX / (size_t(TA) * 4)) return nullptr;
     if (cudaSetDevice(device) != cudaSuccess) return nullptr;
     pool_setup(device);
     optiq_group * g = new optiq_group{ device, R, TA, nullptr };
-    if (cudaMalloc((void **) &g->D, (size_t) R * TA * 4) != cudaSuccess) { delete g; return nullptr; }
+    if (cudaMalloc((void **) &g->D, (size_t) R * TA * 4) != cudaSuccess) {
+        // what the pool keeps (this thread's and the other workers' freed memory) is not available to cudaMalloc: give it back
+        cudaGetLastError();
+        oq_trim_device(device);
+        if (cudaMalloc((void **) &g->D, (size_t) R * TA * 4) != cudaSuccess) { cudaGetLastError(); delete g; return nullptr; }
+    }
     if (cudaMemset(g->D, 0, (size_t) R * TA * 4) != cudaSuccess) { cudaFree(g->D); delete g; return nullptr; }
     return g;
 }
@@ -1553,7 +1574,7 @@ extern "C" void optiq_engine_release(void) {
     oq_tiles_cached.release();
 }
 
-extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_report * rep) {
+static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report * rep) {
     if (!sl || !blocks || !rep || !sl->A || !sl->x || sl->n <= 0 || sl->T <= 0 || sl->nrow <= 0 || sl->nrow > INT_MAX || sl->T > INT_MAX) return -2;
     std::lock_guard<std::recursive_mutex> lock(oq_device_mutex(sl->device));
     oq_cuda_allocations allocations;
@@ -2083,4 +2104,30 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     dfree(dGs); dfree(dGb); dfree(dG0); dfree(dstats); dfree(dprof); dfree(dZd); dfree(dZm); dfree(dUd); dfree(dUm);
     shared_guard.success = true;
     return 0;
+}
+
+// The free memory of a device is measured before a call and can be gone by the time the call asks for it (another worker took
+// it, the driver keeps some). A call that fails for that reason runs again with half of the workspace, up to three times:
+// the matrix then streams in tiles and the output rows are batched finer, which is slower, but the run goes on. A member of an
+// output group is not repeated: it has changed the error of the group by then.
+extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_report * rep) {
+    const int attempts = sl && sl->group ? 1 : 4;
+    const char * fake = getenv("OPTIQ_TEST_OOM_ATTEMPTS");      // tests: the first attempts fail as if the device had no memory
+    const int fake_attempts = fake ? atoi(fake) : 0;
+    double scale = 1.0;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        oq_oom = false;
+        oq_vram_scale = scale;
+        int rc;
+        if (attempt < fake_attempts && attempts > 1) { oq_oom = true; rc = -1; }
+        else rc = engine_run_once(sl, blocks, rep);
+        oq_vram_scale = 1.0;
+        if (rc == 0 || !oq_oom || attempt + 1 == attempts) { oq_oom = false; return rc; }
+        scale *= 0.5;
+        fprintf(stderr, "optiq-engine: out of device memory, again with %d%% of the workspace\n", int(scale * 100));
+        optiq_engine_release();                          // the shared A of this thread
+        oq_trim_device(sl->device);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200 * (attempt + 1)));
+    }
+    return -1;
 }

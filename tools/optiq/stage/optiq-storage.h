@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,28 +21,142 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <vector>
 #include <fcntl.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 #include "optiq-copy.h"
 
-namespace optiq_storage_detail {
-// Without OPTIQ_RAM_MB: 85% of the memory the kernel reports as available (free plus reclaimable page cache). A tiny budget
-// sends every capture to a file mapping, and writing tens of GiB through the page cache of a busy machine is throttled by
-// the block layer: the copy workers sat in rq_qos_wait while the GPUs idled. The rest of the memory stays for the page cache
-// (the model's CPU tensors), pinned buffers and the other processes. A layer needs its carried stream and the dump of a stage
-// in memory at once (32 KiB each per token at 8192 channels): with less, the dump becomes a file mapping, which cannot be
-// pinned for the transfers and is read at disk speed.
-inline size_t default_ram_limit() {
+// What the machine can still give. All the big host allocations of a run are made against this, not only against the budget of
+// the buffers: the budget counts the dumps and the streams, and a run also has pinned buffers, the arrays of the MoE stages,
+// the engine's host vectors and the allocator's own retention. When the memory that is really available falls below a reserve
+// the kernel starts to evict the code and the libraries of the process and everything stops (a stage took 16 minutes instead
+// of 20 seconds), so the reserve is never handed out: buffers go to files, prefetch waits, the pool is given back.
+namespace optiq_mem {
+inline size_t read_kb(const char * path, const char * key) {
     size_t kb = 0;
-    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+    if (FILE * f = std::fopen(path, "r")) {
         char line[256];
-        while (std::fgets(line, sizeof(line), f)) if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+        const size_t k = std::strlen(key);
+        while (std::fgets(line, sizeof(line), f)) if (!std::strncmp(line, key, k)) { std::sscanf(line + k, " %zu", &kb); break; }
         std::fclose(f);
     }
-    return kb ? kb / 100 * 85 << 10 : size_t(1024) << 20;
+    return kb;
+}
+inline unsigned long long read_ull(const char * path) {       // "max" or an unreadable file: no limit
+    unsigned long long v = ULLONG_MAX;
+    if (FILE * f = std::fopen(path, "r")) {
+        char b[64];
+        if (std::fgets(b, sizeof(b), f) && b[0] >= '0' && b[0] <= '9') v = std::strtoull(b, nullptr, 10);
+        std::fclose(f);
+    }
+    return v;
+}
+// The room left under the memory limit of the cgroup (a container is killed at its own limit, whatever the machine has),
+// counting its page cache as reclaimable. SIZE_MAX without a limit.
+inline size_t cgroup_headroom() {
+    unsigned long long limit = read_ull("/sys/fs/cgroup/memory.max"), cur = read_ull("/sys/fs/cgroup/memory.current");
+    const char * stat = "/sys/fs/cgroup/memory.stat";
+    const char * file_key = "file ";
+    if (limit == ULLONG_MAX || cur == ULLONG_MAX) {
+        limit = read_ull("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+        cur = read_ull("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+        stat = "/sys/fs/cgroup/memory/memory.stat";
+        file_key = "total_cache ";
+    }
+    if (limit == ULLONG_MAX || cur == ULLONG_MAX || limit >= (1ULL << 60)) return SIZE_MAX;
+    const unsigned long long cache = (unsigned long long) read_kb(stat, file_key);    // memory.stat counts bytes, not kB
+    const unsigned long long reclaim = std::min<unsigned long long>(cache, cur);
+    return size_t((limit > cur ? limit - cur : 0) + reclaim);
+}
+inline std::atomic<long long> & stamp() { static std::atomic<long long> s{0}; return s; }
+inline std::atomic<size_t> & cached() { static std::atomic<size_t> v{0}; return v; }
+inline long long now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 1; }
+inline std::atomic<long long> & rss_stamp() { static std::atomic<long long> s{0}; return s; }
+inline std::atomic<size_t> & rss_cached() { static std::atomic<size_t> v{0}; return v; }
+// Both readings are cached for 100 ms; after the pool or the heap has been given back they are read again at once (a claim that
+// was refused for the ceiling and then retried would otherwise see the old footprint, and its buffer would go to a file).
+inline void invalidate() { stamp().store(0); rss_stamp().store(0); }
+inline size_t available() {                                 // read at most every 100 ms
+    const long long t = now_ms();
+    if (t - stamp().load() < 100) return cached().load();
+    size_t a = read_kb("/proc/meminfo", "MemAvailable:") * 1024;
+    a = std::min(a, cgroup_headroom());
+    cached().store(a); stamp().store(t);
+    return a;
+}
+inline size_t total() { static const size_t t = read_kb("/proc/meminfo", "MemTotal:") * 1024; return t; }
+// What this process holds: resident anonymous and shared memory (the pinned buffers of the driver are shared mappings). Read at most
+// every 100 ms.
+inline size_t process_rss() {
+    const long long t = now_ms();
+    if (t - rss_stamp().load() < 100) return rss_cached().load();
+    const size_t r = (read_kb("/proc/self/status", "RssAnon:") + read_kb("/proc/self/status", "RssShmem:")) * 1024;
+    rss_cached().store(r); rss_stamp().store(t);
+    return r;
+}
+// A ceiling on the footprint of the process, OPTIQ_RAM_CEILING_MB (default 80% of the memory the machine reports). The kernel and
+// the cgroup cannot be asked what a hypervisor will tolerate: the machine that was killed from outside showed 110 GB, no cgroup
+// limit and 99 GB in use. The ceiling does not depend on what the system says is available.
+inline size_t ceiling() {
+    static const size_t c = [] {
+        if (const char * s = std::getenv("OPTIQ_RAM_CEILING_MB")) {
+            char * end = nullptr; const auto v = std::strtoull(s, &end, 10);
+            if (*s != '-' && end != s && !*end && v <= (SIZE_MAX >> 20)) return size_t(v) << 20;
+        }
+        const size_t t = total();
+        return t ? t / 100 * 80 : SIZE_MAX;
+    }();
+    return c;
+}
+// OPTIQ_RAM_RESERVE_MB; default the larger of 8 GiB and a twelfth of the memory (at most a quarter).
+inline size_t reserve() {
+    static const size_t r = [] {
+        if (const char * s = std::getenv("OPTIQ_RAM_RESERVE_MB")) {
+            char * end = nullptr; const auto v = std::strtoull(s, &end, 10);
+            if (*s != '-' && end != s && !*end && v <= (SIZE_MAX >> 20)) return size_t(v) << 20;
+        }
+        const size_t t = total();
+        return t ? std::min(std::max(size_t(8) << 30, t / 12), t / 4) : size_t(8) << 30;
+    }();
+    return r;
+}
+// glibc keeps what a thread freed in the arena of that thread: with a thread per member (std::async) and blocks of 1-32 MiB,
+// the freed ones stay in the arenas of threads that are gone and the process grows by gigabytes per layer. A block of 1 MiB or
+// more gets its own mapping (the threshold is fixed here: glibc raises it to 32 MiB by itself when such a block is freed, which
+// puts the blocks back in the arenas), the arenas are few, and the heap is trimmed at the end of every stage.
+inline void tune_malloc() {
+#ifdef __GLIBC__
+    const char * e = std::getenv("OPTIQ_MALLOC_TUNE");
+    if (e && !std::strcmp(e, "0")) return;
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    mallopt(M_TRIM_THRESHOLD, 64 << 20);
+    mallopt(M_ARENA_MAX, 8);
+#endif
+}
+inline void trim_heap() {
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+}
+}
+
+namespace optiq_storage_detail {
+// Without OPTIQ_RAM_MB: 75% of what is available at the start (MemAvailable, and the room under the memory limit of the cgroup
+// if there is one). A tiny budget sends every capture to a file mapping, and writing tens of GiB through the page cache of a busy
+// machine is throttled by the block layer: the copy workers sat in rq_qos_wait while the GPUs idled. The rest stays for what the
+// budget does not count (pinned buffers, the arrays of the MoE stages, the allocator, the page cache of the code and of the
+// model's CPU tensors) and for the reserve that is never handed out. A layer needs its carried stream and the dump of a stage in
+// memory at once (32 KiB each per token at 8192 channels): with less, the dump becomes a file mapping, which cannot be pinned for
+// the transfers and is read at disk speed.
+inline size_t default_ram_limit() {
+    const size_t a = optiq_mem::available();
+    return a ? a / 100 * 75 : size_t(1024) << 20;
 }
 inline std::atomic<size_t> & ram_used() { static std::atomic<size_t> n{0}; return n; }
 inline size_t ram_limit() {
@@ -53,6 +171,10 @@ inline size_t ram_limit() {
     return n;
 }
 inline bool claim(size_t n) {
+    if (n >= (size_t(1) << 20)) {
+        if (optiq_mem::available() < optiq_mem::reserve() + n) return false;                              // the reserve is not handed out
+        if (std::max(optiq_mem::process_rss(), ram_used().load()) + n > optiq_mem::ceiling()) return false; // nor the ceiling
+    }
     auto & used = ram_used();
     size_t old = used.load();
     do { if (old > ram_limit() || n > ram_limit() - old) return false; }
@@ -100,6 +222,7 @@ inline bool claim_evicting(size_t n) {
     const size_t pooled_now = pool_bytes().load(), used = ram_used().load();
     if (!pooled_now || pooled_now > used || n > ram_limit() || used - pooled_now > ram_limit() - n) return false;
     trim_pool();
+    optiq_mem::invalidate();
     return claim(n);
 }
 // With 4 KiB pages the first touch of every page of a big block is a fault: 1.9 GiB/s on a virtual machine, so the dump of a
@@ -173,6 +296,147 @@ struct block {
         close(fd); fd = -1;
     }
 };
+}
+
+namespace optiq_mem {
+// Set by the monitor when the available memory has stayed below a quarter of the reserve for OPTIQ_RAM_ABORT_S seconds (default
+// 30; 0 turns it off): giving the pool and the heap back did not help, and a machine in that state is killed by its hypervisor
+// or its container, with whatever the layer had done. The run stops itself instead, at a point where it can: the rows of the
+// layers that are finished are on disk and the run is taken up again with --ol-from and --ol-load-rows.
+inline std::atomic<bool> & exhausted() { static std::atomic<bool> f{false}; return f; }
+inline void check_exhausted() { if (exhausted().load()) throw std::runtime_error("the memory is exhausted"); }
+// Give back what can be given back: the pool of big blocks, the recycled arrays, what the allocator keeps.
+inline void shed() {
+    optiq_storage_detail::trim_pool();
+    optiq_array_pool_trim();
+    trim_heap();
+    invalidate();
+}
+// A reservation for a host allocation that is about to be touched (the gather of the input rows of an expert, a prefetched
+// batch). MemAvailable only falls when the pages are written, so the reservations in flight are counted too (a little too
+// carefully: an array already written is counted twice). If it does not fit with the reserve, the pool and the allocator are
+// shed first, and then the caller waits for the holders to finish; the first holder is never made to wait, and nobody waits
+// for ever (after OPTIQ_RAM_WAIT_S, default 120, it goes on and says so). Acquire in the order the items will be used, release
+// when the item is used up, and the oldest holder can always finish.
+class gate {
+    size_t held = 0;
+    bool refused = false;
+    struct state { std::mutex m; std::condition_variable cv; size_t in_flight = 0; };
+    static state & st() { static state s; return s; }
+public:
+    gate() = default;
+    // wait = false: take the reservation only if it fits now (for an item prepared ahead that nobody needs yet); ok() says
+    // whether it was taken. The oldest item, the one that is needed, is acquired with wait = true.
+    explicit gate(size_t bytes, const char * what = "", bool wait = true) : held(bytes) {
+        if (!bytes) return;
+        state & s = st();
+        static const long limit_s = [] { const char * e = std::getenv("OPTIQ_RAM_WAIT_S"); return e ? std::atol(e) : 120L; }();
+        const auto t0 = std::chrono::steady_clock::now();
+        bool shed_done = false;
+        std::unique_lock<std::mutex> lock(s.m);
+        for (;;) {
+            if (s.in_flight == 0 || (available() >= reserve() + s.in_flight + bytes && process_rss() + s.in_flight + bytes <= ceiling())) break;
+            if (!shed_done) { lock.unlock(); shed(); lock.lock(); shed_done = true; continue; }
+            if (!wait) { held = 0; refused = true; return; }
+            if (exhausted().load()) break;                 // the run is being stopped: the caller finds out at its next check
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(limit_s)) {
+                std::fprintf(stderr, "optiq: %s waited %ld s for %zu MiB of memory (available %zu MiB, reserve %zu MiB), going on\n", what, limit_s,
+                             bytes >> 20, available() >> 20, reserve() >> 20);
+                break;
+            }
+            s.cv.wait_for(lock, std::chrono::milliseconds(200));
+            invalidate();
+        }
+        s.in_flight += bytes;
+    }
+    gate(const gate &) = delete;
+    gate & operator=(const gate &) = delete;
+    gate(gate && o) noexcept : held(o.held), refused(o.refused) { o.held = 0; o.refused = false; }
+    gate & operator=(gate && o) noexcept { if (this != &o) { release(); held = o.held; refused = o.refused; o.held = 0; o.refused = false; } return *this; }
+    bool ok() const { return !refused; }
+    ~gate() { release(); }
+    void release() {
+        if (!held) return;
+        state & s = st();
+        { std::lock_guard<std::mutex> lock(s.m); s.in_flight -= std::min(s.in_flight, held); }
+        held = 0;
+        s.cv.notify_all();
+    }
+};
+// What a run holds, for the log at the end of a stage: resident anonymous memory, the budget of the buffers (and the pooled part
+// of it), what is available, and what the allocator keeps although the program freed it (fordblks: free chunks inside the
+// arenas, the number that grows when threads leave fragments behind).
+inline std::string report() {
+    const double gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
+    const double anon = double(read_kb("/proc/self/status", "RssAnon:") * 1024) * gib;
+    double in_use = 0, kept = 0;
+#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
+    const struct mallinfo2 mi = mallinfo2();
+    in_use = double(mi.uordblks) * gib; kept = double(mi.fordblks) * gib;
+#endif
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "memory: resident anon %.1f GiB, buffers %.1f GiB of %.1f (pooled %.1f), malloc in use %.1f / kept free %.1f GiB, available %.1f GiB (reserve %.1f)",
+                  anon, double(optiq_storage_detail::ram_used().load()) * gib, double(optiq_storage_detail::ram_limit()) * gib,
+                  double(optiq_storage_detail::pool_bytes().load()) * gib, in_use, kept, double(available()) * gib, double(reserve()) * gib);
+    return buf;
+}
+// A thread that gives the pool and the heap back when the available memory is below the reserve, whoever is holding it.
+// Started once; it ends with the process, before the statics it uses are destroyed.
+inline void start_monitor() {
+    struct monitor {
+        std::atomic<bool> stop{false};
+        std::thread t;
+        monitor() {
+            t = std::thread([this] {
+                const char * e = std::getenv("OPTIQ_RAM_ABORT_S");
+                const long abort_s = e ? std::atol(e) : 30L;
+                long long low_since = 0;
+                while (!stop.load()) {
+                    for (int i = 0; i < 5 && !stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    invalidate();
+                    const size_t a = available();
+                    if (a < reserve() || process_rss() > ceiling()) shed();
+                    if (abort_s > 0 && a < reserve() / 4) {
+                        const long long now = now_ms();
+                        if (!low_since) low_since = now;
+                        else if (now - low_since > abort_s * 1000 && !exhausted().exchange(true))
+                            std::fprintf(stderr, "optiq: the memory is exhausted (available %zu MiB, a quarter of the reserve is %zu MiB, for %ld s); "
+                                         "stopping. The rows of the finished layers are in the output directory: continue with "
+                                         "--ol-from <first layer without rows> --ol-load-rows <that directory>\n", a >> 20, (reserve() / 4) >> 20, abort_s);
+                    } else {
+                        low_since = 0;
+                    }
+                }
+            });
+        }
+        ~monitor() { stop.store(true); if (t.joinable()) t.join(); }
+    };
+    static const bool once = [] {
+        optiq_storage_detail::pool_mutex(); optiq_storage_detail::pool_list(); optiq_storage_detail::pool_bytes();   // created before the monitor, destroyed after it
+        optiq_array_pool_detail::pool();
+        static monitor m;
+        return true;
+    }();
+    (void) once;
+}
+// The facts the budget is made of, for the log at the start of a run.
+inline std::string describe() {
+    const double gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
+    const size_t head = cgroup_headroom();
+    char limit[64];
+    if (head == SIZE_MAX) std::snprintf(limit, sizeof(limit), "no cgroup limit");
+    else std::snprintf(limit, sizeof(limit), "cgroup headroom %.1f GiB", double(head) * gib);
+    char buf[320];
+    std::snprintf(buf, sizeof(buf), "memory at the start: total %.1f GiB, available %.1f GiB (%s), reserve %.1f GiB, ceiling of the process %.1f GiB, budget of the buffers %.1f GiB",
+                  double(total()) * gib, double(read_kb("/proc/meminfo", "MemAvailable:") * 1024) * gib, limit, double(reserve()) * gib,
+                  double(ceiling()) * gib, double(optiq_storage_detail::ram_limit()) * gib);
+    return buf;
+}
+// Call first in main, before any thread.
+inline void init() {
+    tune_malloc();
+    start_monitor();
+}
 }
 
 template<class T> class optiq_buffer {

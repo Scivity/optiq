@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -544,9 +545,18 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         auto work = [&](int widx) {
             const int dev = devs[widx % devs.size()];
             while (!failed) {
+                if (optiq_mem::exhausted().load()) { fprintf(stderr, "stopping: the memory is exhausted\n"); failed = true; break; }
                 const int64_t e = next.fetch_add(1);
                 if (e >= E) break;
                 std::map<const dumpf *, std::shared_ptr<inputs>> mine;
+                // one reservation for everything this expert gathers (A and what is made of it, once per dump), taken before
+                // anything is gathered: a worker that held one and waited for another could wait for the others for ever
+                size_t need = 0;
+                {
+                    std::set<const dumpf *> counted;
+                    for (int i : ex) if (counted.insert(items[i].d.get()).second) need += erm[items[i].d.get()][e].size() * (size_t) n * sizeof(float) * 2;
+                }
+                optiq_mem::gate gate(need, "expert inputs");
                 for (int i : ex) {
                     item & it = items[i];
                     const int64_t R = it.w.ne1;
@@ -730,7 +740,9 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
             std::vector<int32_t> tok;
             const float * A = nullptr;
             int64_t T = 0;
+            optiq_mem::gate hold;                 // the memory of Aown, from the issue of the member to its use
         };
+        auto member_bytes = [&](int64_t m) -> size_t { return m < E ? erows[m].size() * (size_t) nm(m) * sizeof(float) : 0; };
         auto make_memb = [&](int64_t m, bool init) {
             const int n = nm(m);
             memb mb;
@@ -788,9 +800,21 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
             std::deque<std::future<memb>> ahead;
             int64_t issued = 0;
             const bool init = pass == 1;
-            auto fill = [&]() { while (ahead.size() < kAhead && issued < M) ahead.push_back(std::async(std::launch::async, make_memb, issued++, init)); };
+            auto fill = [&]() {
+                while (ahead.size() < kAhead && issued < M) {
+                    optiq_mem::gate g(member_bytes(issued), "MoE member", ahead.empty());
+                    if (!g.ok()) break;               // not enough memory for one more ahead: the device gets on with what it has
+                    const int64_t m = issued++;
+                    ahead.push_back(std::async(std::launch::async, [&make_memb, m, init, g = std::move(g)]() mutable {
+                        memb mb = make_memb(m, init);
+                        mb.hold = std::move(g);
+                        return mb;
+                    }));
+                }
+            };
             fill();
             for (int64_t m = 0; m < M && !failed; ++m) {
+                if (optiq_mem::exhausted().load()) { fprintf(stderr, "stopping: the memory is exhausted\n"); failed = true; break; }
                 memb mb = ahead.front().get();
                 ahead.pop_front();
                 fill();
@@ -816,9 +840,21 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
             double secs_tot = 0;
             std::deque<std::future<memb>> sweep_ahead;
             int64_t sweep_issued = M - 1;
-            auto sweep_fill = [&]() { while (sweep_ahead.size() < kAhead && sweep_issued >= 0) sweep_ahead.push_back(std::async(std::launch::async, make_memb, sweep_issued--, false)); };
+            auto sweep_fill = [&]() {
+                while (sweep_ahead.size() < kAhead && sweep_issued >= 0) {
+                    optiq_mem::gate g(member_bytes(sweep_issued), "MoE member", sweep_ahead.empty());
+                    if (!g.ok()) break;
+                    const int64_t m = sweep_issued--;
+                    sweep_ahead.push_back(std::async(std::launch::async, [&make_memb, m, g = std::move(g)]() mutable {
+                        memb mb = make_memb(m, false);
+                        mb.hold = std::move(g);
+                        return mb;
+                    }));
+                }
+            };
             sweep_fill();
             for (int64_t m = M - 1; m >= 0 && !failed; --m) {              // the shared expert first, then the experts
+                if (optiq_mem::exhausted().load()) { fprintf(stderr, "stopping: the memory is exhausted\n"); failed = true; break; }
                 memb mb = sweep_ahead.front().get();
                 sweep_ahead.pop_front();
                 sweep_fill();
@@ -909,6 +945,12 @@ void optiq_prefetch_layer(int layer, int qtype) {
             }
         }
     }
+    {   // the threads of the earlier layers are done: join them (a finished thread keeps its stack and its allocator arena until then)
+        std::lock_guard<std::mutex> lk(g_prep_mu);
+        for (auto it = g_prep_threads.begin(); it != g_prep_threads.end();) {
+            if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) it = g_prep_threads.erase(it); else ++it;
+        }
+    }
     g_prep_threads.push_back(std::async(std::launch::async, [jobs = std::move(jobs)]() mutable {
         for (auto & j : jobs) {
             try { j.second.set_value(prepare_tensor(j.first)); } catch (...) { j.second.set_value(nullptr); }
@@ -934,6 +976,7 @@ int optiq_run_stage(int layer, int stage, int device, optiq_dumps & dumps, std::
 
 #ifndef OPTIQ_STAGE_NO_MAIN
 static int main_impl(int argc, char ** argv) {
+    optiq_mem::init();
     int layer = 0, stage = 0, device = -1;
     std::string dump, out, baseline, imat_path, qtype = "q4_K";
     for (int i = 1; i < argc; ++i) {

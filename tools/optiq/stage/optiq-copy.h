@@ -122,6 +122,13 @@ struct holder {
 inline holder & pool() { static holder h; return h; }
 constexpr size_t min_bytes = size_t(1) << 20, max_entries = 12;
 }
+// Give the recycled arrays back to the system.
+inline void optiq_array_pool_trim() {
+    auto & h = optiq_array_pool_detail::pool();
+    std::lock_guard<std::mutex> lock(h.mutex);
+    for (auto & e : h.free_list) ::operator delete(e.p);
+    h.free_list.clear();
+}
 template<class T> class optiq_owned_array {
     static_assert(std::is_trivially_default_constructible<T>::value && std::is_trivially_destructible<T>::value, "raw storage");
     T * p = nullptr;

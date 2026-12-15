@@ -311,6 +311,7 @@ static void save_dumps(const optiq_dumps & D, const std::string & dir) {
 }
 
 static int main_impl(int argc, char ** argv) {
+    optiq_mem::init();
     std::setlocale(LC_NUMERIC, "C");
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
 
@@ -408,6 +409,7 @@ static int main_impl(int argc, char ** argv) {
     setenv("QS_START", "0", 1);
     setenv("QS_STOP", "-1", 1);
     llama_backend_init();
+    LOG_INF("%s\n", optiq_mem::describe().c_str());
     auto init = common_init_from_params(params, true);
     llama_model * model = init->model();
     if (!model) {
@@ -566,7 +568,9 @@ static int main_impl(int argc, char ** argv) {
     // from `in` (or the embeddings when null), the stream leaving layer `layer` is stored in `outs` when asked for
     const size_t seq_tokens = (size_t) (per + (add_bos ? 1 : 0));
     using streams = optiq_streams;
-    auto run_all = [&](const streams * in, streams * outs, const std::map<std::string, const streams *> * extra = nullptr) {
+    // consume_in: `in` is read for the last time (the pass that makes the stream of the next layer): a sequence is freed as soon as its
+    // batch has been decoded, so the stream that leaves and the one that enters are not both resident (34 GB each at 1 M tokens)
+    auto run_all = [&](const streams * in, streams * outs, const std::map<std::string, const streams *> * extra = nullptr, bool consume_in = false) {
         if (outs) {
             outs->assign(chunks.size(), {});
         }
@@ -623,6 +627,7 @@ static int main_impl(int argc, char ** argv) {
                     batch.add(t, pos++, (llama_seq_id) k, true);
                 }
             }
+            optiq_mem::check_exhausted();
             auto input = prepared.next();
             C.inject = in ? &input.inject : nullptr;
             C.extra = std::move(input.extra);
@@ -642,6 +647,7 @@ static int main_impl(int argc, char ** argv) {
             C.inject = nullptr;
             C.extra.clear();
             if (outs && !C.out_seen) throw std::runtime_error("capture did not produce the layer output");
+            if (consume_in && in) for (size_t k = 0; k < ns; ++k) const_cast<streams &>(*in)[c0 + k].clear();
             progress.advance();
         }
         writer.drain();
@@ -725,13 +731,46 @@ static int main_impl(int argc, char ** argv) {
     std::vector<int> stage_count(A->stages.size(), 0);
     double carry_sum = 0;
     int carry_count = 0, stages_done = 0, stages_total = 0;
+    // A PLE layer (the layer of a model that reads a table of tens of GB through the page cache) takes several times as long as the
+    // others, and there are few of them. It is left out of the averages of the stages (one such layer would raise the ETA of all
+    // the others), and is charged by its own slowdown: the one measured on the PLE layers that are done, 4x before any is.
+    // Inside a PLE layer the slowdown is that of the stages already done against the same stages of a normal layer.
+    auto is_ple_layer = [&](int L) { return L >= 0 && L < LLAMA_MAX_LAYERS && hp.is_ple((uint32_t) L); };
+    const double ple_guess = 4.0;
+    double ple_scale_sum = 0;
+    int ple_seen = 0;
+    double cur_elapsed = 0, cur_normal = 0;               // the layer being run: what its done stages took, and what they take in a normal layer
+    bool cur_normal_known = true;
     auto stage_exists = [&](int L, size_t si) {
         for (const auto & w : A->stages[si].weights) if (tmap.count("blk." + std::to_string(L) + "." + w + ".weight")) return true;
         return false;
     };
     for (int L = from; L <= to; ++L) for (size_t si = 0; si < A->stages.size(); ++si) stages_total += stage_exists(L, si);
+    auto ple_pending = [&](int L) { for (int next = L + 1; next <= to; ++next) if (is_ple_layer(next)) return true; return false; };
+    auto ple_scale = [&]() { return ple_seen ? ple_scale_sum / ple_seen : ple_guess; };
+    // seconds to the end of the run from the point after stage `after` of layer L (the carry of L still to come if carry_left)
+    auto estimate = [&](int L, int after, bool carry_left, bool & known) {
+        known = loop_mode || carry_count > 0;
+        const double carry = !loop_mode && carry_count ? carry_sum / carry_count : 0;
+        double rest = 0;
+        for (size_t k = after + 1; k < A->stages.size(); ++k) if (stage_exists(L, k)) {
+            if (!stage_count[k]) known = false; else rest += stage_sum[k] / stage_count[k];
+        }
+        if (carry_left) rest += carry;
+        double total = rest * (is_ple_layer(L) ? (cur_normal_known && cur_normal > 0 ? cur_elapsed / cur_normal : ple_scale()) : 1.0);
+        for (int next = L + 1; next <= to; ++next) {
+            double layer = carry;
+            for (size_t k = 0; k < A->stages.size(); ++k) if (stage_exists(next, k)) {
+                if (!stage_count[k]) known = false; else layer += stage_sum[k] / stage_count[k];
+            }
+            total += layer * (is_ple_layer(next) ? ple_scale() : 1.0);
+        }
+        return total;
+    };
     for (int L = from; L <= to; ++L) {
         const auto t_layer = std::chrono::steady_clock::now();
+        const bool ple_layer = is_ple_layer(L);
+        cur_elapsed = 0; cur_normal = 0; cur_normal_known = true;
         if (quantize && L + 1 <= to) {
             optiq_prefetch_layer(L + 1, (int) qtype);     // the next layer's while this one runs (the CPU is idle during captures)
         }
@@ -771,6 +810,9 @@ static int main_impl(int argc, char ** argv) {
             C.stage = stage;
             optiq_progress stage_progress("L" + std::to_string(L) + "/S" + std::to_string(stage) + "/" + std::to_string(A->stages.size()) + " " + present.front(), 0, true, "steps",
                                           stage_count[si] ? stage_sum[si] / stage_count[si] : 0);
+            // the end of the previous stage: its dumps are freed; hand the allocator's leftovers back and say what the run holds
+            optiq_mem::trim_heap();
+            LOG_INF("layer %d stage %d: %s\n", L, stage, optiq_mem::report().c_str());
             optiq_dumps D;
             C.D = &D;
             C.want.clear();
@@ -799,8 +841,13 @@ static int main_impl(int argc, char ** argv) {
                 std::filesystem::create_directories(sdir);
                 save_dumps(D, sdir);
                 LOG_INF("layer %d stage %d: captured in %.1f s, dumps in %s\n", L, stage, std::chrono::duration<double>(t1 - t0).count(), sdir.c_str());
-                stage_sum[si] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                ++stage_count[si]; ++stages_done;
+                {
+                    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    cur_elapsed += took;
+                    if (stage_count[si]) cur_normal += stage_sum[si] / stage_count[si]; else cur_normal_known = false;
+                    if (!ple_layer) { stage_sum[si] += took; ++stage_count[si]; }
+                    ++stages_done;
+                }
                 stage_progress.finish();
                 continue;
             }
@@ -827,23 +874,16 @@ static int main_impl(int argc, char ** argv) {
             LOG_INF("layer %d stage %d: capture %.1f s, quantize %.1f s\n", L, stage,
                     std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
             C.D = nullptr;
-            stage_sum[si] += std::chrono::duration<double>(t2 - t0).count();
-            ++stage_count[si]; ++stages_done;
+            {
+                const double took = std::chrono::duration<double>(t2 - t0).count();
+                cur_elapsed += took;
+                if (stage_count[si]) cur_normal += stage_sum[si] / stage_count[si]; else cur_normal_known = false;
+                if (!ple_layer) { stage_sum[si] += took; ++stage_count[si]; }
+                ++stages_done;
+            }
             stage_progress.finish();
-            double remaining = 0;
-            bool known = loop_mode || carry_count > 0;
-            for (int next = L + 1; next <= to; ++next) {
-                for (size_t k = 0; k < A->stages.size(); ++k) if (stage_exists(next, k)) {
-                    if (!stage_count[k]) known = false;
-                    else remaining += stage_sum[k] / stage_count[k];
-                }
-                if (!loop_mode && carry_count) remaining += carry_sum / carry_count;
-            }
-            for (size_t k = si + 1; k < A->stages.size(); ++k) if (stage_exists(L, k)) {
-                if (!stage_count[k]) known = false;
-                else remaining += stage_sum[k] / stage_count[k];
-            }
-            if (!loop_mode && carry_count) remaining += carry_sum / carry_count;
+            bool known = false;
+            const double remaining = estimate(L, (int) si, true, known);
             LOG_INF("progress overall: stages %d/%d, layer %d/%d, elapsed %s, ETA~ %s\n", stages_done, stages_total, L - from + 1, to - from + 1,
                     optiq_duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count()).c_str(),
                     known ? optiq_duration(remaining).c_str() : "learning (waiting for first complete layer)");
@@ -851,9 +891,11 @@ static int main_impl(int argc, char ** argv) {
         if (!loop_mode) {                                      // (a looped model runs from the embeddings every time)
             C.stage = 0;
             const auto carry_start = std::chrono::steady_clock::now();
-            run_all(enter, &stream_out, &blocks_in);
-            carry_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - carry_start).count();
-            ++carry_count;
+            run_all(enter, &stream_out, &blocks_in, enter == &stream_in);
+            const double carried = std::chrono::duration<double>(std::chrono::steady_clock::now() - carry_start).count();
+            cur_elapsed += carried;
+            if (carry_count) cur_normal += carry_sum / carry_count; else cur_normal_known = false;
+            if (!ple_layer) { carry_sum += carried; ++carry_count; }
             stream_in = std::move(stream_out);
             have_stream = true;
         }
@@ -862,17 +904,15 @@ static int main_impl(int argc, char ** argv) {
             else ++it;
         }
         save_recipe(L);
+        optiq_mem::shed();
+        LOG_INF("layer %d: %s\n", L, optiq_mem::report().c_str());
         LOG_INF("layer %d done in %.1f s\n", L, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_layer).count());
-        double layer_eta = 0; bool layer_eta_known = true;
-        for (int next = L + 1; next <= to; ++next) {
-            for (size_t k = 0; k < A->stages.size(); ++k) if (stage_exists(next, k)) {
-                if (!stage_count[k]) layer_eta_known = false;
-                else layer_eta += stage_sum[k] / stage_count[k];
-            }
-            if (!loop_mode && carry_count) layer_eta += carry_sum / carry_count;
-        }
-        LOG_INF("progress overall: layers %d/%d, stages %d/%d, ETA~ %s\n", L - from + 1, to - from + 1, stages_done, stages_total,
-                layer_eta_known ? optiq_duration(layer_eta).c_str() : "learning");
+        if (ple_layer && cur_normal_known && cur_normal > 0) { ple_scale_sum += cur_elapsed / cur_normal; ++ple_seen; }
+        bool layer_eta_known = false;
+        const double layer_eta = estimate(L, (int) A->stages.size() - 1, false, layer_eta_known);
+        LOG_INF("progress overall: layers %d/%d, stages %d/%d, ETA~ %s%s\n", L - from + 1, to - from + 1, stages_done, stages_total,
+                layer_eta_known ? optiq_duration(layer_eta).c_str() : "learning",
+                layer_eta_known && !ple_seen && ple_pending(L) ? " (a PLE layer still to come is counted at 4x)" : "");
     }
     save_recipe(to);
     LOG_INF("recipe of the run: %s/optiq.yaml\n", out.c_str());

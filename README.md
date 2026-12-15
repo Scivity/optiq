@@ -362,12 +362,33 @@ Details that follow from the models:
 
 ### Memory and transfers
 
-- **Budget.** The dumps of a stage and the carried streams live in RAM blocks counted against `OPTIQ_RAM_MB` (default 85% of
-  `MemAvailable` at the start); what does not fit goes to an unlinked scratch file mapping (`OPTIQ_OFFLOAD_DIR`, the space is
-  reserved up front, so a full disk is an error and not a later fault). A freed block of 256 MiB or more is kept for the next
-  buffer of about its size, so a stage does not page-fault 50 GiB again. A pooled block is unpinned and marked `MADV_FREE`: it
-  comes back with its pages when nobody wants the memory, and the kernel takes them for the page cache when somebody does (the
-  table of the PLE layer is read through it); it is given back to the system when a claim needs the room.
+- **Budget.** The dumps of a stage and the carried streams live in RAM blocks counted against `OPTIQ_RAM_MB` (default 75% of
+  what is available at the start: `MemAvailable`, and the room under the memory limit of the cgroup if there is one); what does
+  not fit goes to an unlinked scratch file mapping (`OPTIQ_OFFLOAD_DIR`, the space is reserved up front, so a full disk is an
+  error and not a later fault). A freed block of 256 MiB or more is kept for the next buffer of about its size, so a stage does
+  not page-fault 50 GiB again. A pooled block is unpinned and marked `MADV_FREE`: it comes back with its pages when nobody wants
+  the memory, and the kernel takes them for the page cache when somebody does (the table of the PLE layer is read through it);
+  it is given back to the system when a claim needs the room.
+- **Reserve.** The budget counts the dumps and the streams; a run also has pinned buffers, the arrays of the MoE stages, the
+  host vectors of the engine and the retention of the allocator. When the memory that is really available falls below a
+  reserve (`OPTIQ_RAM_RESERVE_MB`, default the larger of 8 GiB and a twelfth of the memory) the kernel evicts the code and the
+  libraries of the process and everything stops, and a hypervisor or a container kills what exceeds its limit, so the reserve is
+  never handed out, and the process as a whole stays under a ceiling (`OPTIQ_RAM_CEILING_MB`, default 80% of the memory the
+  machine reports: a container shows no limit of the hypervisor above it, which can kill the machine at a footprint that the
+  system calls available): a buffer that would use the reserve or the ceiling goes to a file, the input rows of an expert and the members of the MoE group are
+  taken under a reservation (`OPTIQ_RAM_WAIT_S`, default 120, after which a waiting one goes on and says so; what is only
+  prepared ahead is not taken when it does not fit), and a monitor thread gives the pool and the heap back whenever the
+  available memory is below the reserve. If it stays below a quarter of the reserve for `OPTIQ_RAM_ABORT_S` seconds (default 30;
+  0 turns it off) the run stops itself at the next batch, expert or member and says how to continue (`--ol-from` and
+  `--ol-load-rows`): the rows of the finished layers are on disk, and a stop of the run costs one layer, a kill of the machine
+  costs the run.
+- **Allocator.** glibc keeps what a thread freed in the arena of that thread, and with a thread per member and blocks of
+  1-32 MiB the process grew by gigabytes per layer. A block of 1 MiB or more gets its own mapping (the threshold is fixed:
+  glibc raises it to 32 MiB by itself), the arenas are few, and the heap is trimmed at the end of every stage
+  (`OPTIQ_MALLOC_TUNE=0` leaves glibc as it is). The log has a `memory:` line at the start of every stage and layer: resident
+  anonymous memory, the budget and its pooled part, what malloc holds and what it keeps free, what is available.
+- **Carried stream.** In the pass that makes the stream of the next layer, a sequence of the stream that enters is freed as soon as
+  its batch has been decoded, so the two streams are not both resident.
 - **Sizing.** A token costs 4 x channels bytes in the carried stream and as much in the dump of a stage: 32 KiB each at a
   width of 8192 (the hyper-connection stages of `qwen4exp`). Both have to be resident for a layer to run at the speed of RAM,
   which is about 1.1 M tokens on 110 GB. Beyond that the dump becomes a file mapping, which cannot be pinned and is read at
@@ -383,7 +404,11 @@ Details that follow from the models:
   all tokens, and the error of a row keeps all of them.
 - **Device memory.** The stream-ordered pool keeps at most `OPTIQ_POOL_KEEP_MB` of what was freed; the transfer slots of a
   thread live between calls (`cudaHostAlloc` and `cudaFree` synchronise the whole device); every temporary is released on
-  the error paths. The engine takes one search workspace per GPU at a time, from what the GPU has free at that moment.
+  the error paths. The engine takes one search workspace per GPU at a time, from what the GPU has free at that moment; a call
+  that fails for want of device memory (it can be gone between the measurement and the request) is run again with half of the
+  workspace, up to three times, which streams the matrix in tiles and batches the output rows finer. A member of an output group
+  is not repeated, it has changed the error of the group by then; the buffer of the group is allocated again after the pool has
+  been given back.
 
 ## Performance
 
@@ -588,7 +613,12 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_WORKERS` | worker threads per device for experts (default 4) |
 | `OPTIQ_SHARDS` | stage 8: at least this many row shards (default: one per device; more are made when the rows do not fit) |
 | `OPTIQ_AHEAD` | stage 8: members gathered on the CPU ahead of the device, per GPU (default 4; each holds the input rows of one expert, up to 1.5 GiB) |
-| `OPTIQ_RAM_MB` | RAM budget for dumps and carried streams (default 85% of `MemAvailable`; 0: everything in file mappings) |
+| `OPTIQ_RAM_MB` | RAM budget for dumps and carried streams (default 75% of what is available; 0: everything in file mappings) |
+| `OPTIQ_RAM_RESERVE_MB` | memory that is never handed out (default the larger of 8 GiB and a twelfth of the memory) |
+| `OPTIQ_RAM_CEILING_MB` | ceiling of the resident memory of the process (default 80% of the memory the machine reports) |
+| `OPTIQ_RAM_WAIT_S` | how long a reservation waits for memory before it goes on (default 120) |
+| `OPTIQ_RAM_ABORT_S` | stop the run when the available memory has been below a quarter of the reserve for this long (default 30; 0: never) |
+| `OPTIQ_MALLOC_TUNE` | `0` leaves the glibc allocator as it is (default: fixed `mmap` threshold, few arenas, trim after every stage) |
 | `OPTIQ_OFFLOAD_DIR` | where the scratch files go (default: the temporary directory); needs the space of what does not fit the budget |
 | `OPTIQ_COPY_THREADS` | CPU copy workers (default: up to 8 from the CPU affinity; 0: serial copies) |
 | `OPTIQ_TILE_MB` | size of one of the two activation tiles (default 32 MiB) |
@@ -619,6 +649,7 @@ The tests of the storage and the engine are built on request (the CUDA ones need
 ```
 cmake --build build -j --target optiq-storage-test optiq-copy-test optiq-capture-test optiq-engine-test
 build/bin/optiq-storage-test; build/bin/optiq-storage-test disk; build/bin/optiq-storage-test pool
+build/bin/optiq-storage-test pressure; build/bin/optiq-storage-test stress
 build/bin/optiq-copy-test; build/bin/optiq-capture-test; build/bin/optiq-engine-test
 ```
 

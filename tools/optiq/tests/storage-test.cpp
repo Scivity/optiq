@@ -1,5 +1,8 @@
 #include "../stage/optiq-storage.h"
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <random>
 #include <cstdio>
 #include <thread>
 
@@ -11,6 +14,112 @@ int main(int argc, char ** argv) {
     try {
         const bool disk = argc > 1 && std::string(argv[1]) == "disk";
         const bool pool = argc > 1 && std::string(argv[1]) == "pool";    // a budget that holds big blocks: they are recycled
+        const bool pressure = argc > 1 && std::string(argv[1]) == "pressure";   // a reserve that the machine cannot give
+        if (pressure) {
+            setenv("OPTIQ_RAM_MB", "1024", 1);
+            setenv("OPTIQ_RAM_RESERVE_MB", "1000000000", 1);       // a million GiB: nothing is available beyond it
+            setenv("OPTIQ_RAM_WAIT_S", "1", 1);
+            setenv("OPTIQ_RAM_ABORT_S", "1", 1);
+            optiq_mem::init();
+            check(optiq_mem::available() < optiq_mem::reserve(), "the reserve should not be available");
+            {   // a big buffer does not get RAM that is below the reserve: it goes to a file
+                optiq_buffer<unsigned char> big(size_t(300) << 20, 5);
+                check(big.file_backed() && big[(size_t(300) << 20) - 1] == 5, "a buffer below the reserve should be file backed");
+            }
+            {   // the first holder never waits; the next one is refused when it does not wait, and waits a second when it does
+                optiq_mem::gate first(size_t(64) << 20, "first");
+                check(first.ok(), "the first holder was refused");
+                optiq_mem::gate second(size_t(64) << 20, "second", false);
+                check(!second.ok(), "a second holder should be refused without waiting");
+                const auto t0 = std::chrono::steady_clock::now();
+                optiq_mem::gate third(size_t(64) << 20, "third", true);
+                const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                check(third.ok() && waited >= 0.9 && waited < 5.0, "a waiting holder should go on after OPTIQ_RAM_WAIT_S");
+                first.release();
+                third.release();
+                optiq_mem::gate fourth(size_t(64) << 20, "fourth", false);
+                check(fourth.ok(), "with nobody holding, the first holder is not refused");
+            }
+            {   // a holder released from another thread lets the waiting one in at once
+                optiq_mem::gate first(size_t(64) << 20, "first");
+                std::thread releaser([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); first.release(); });
+                const auto t0 = std::chrono::steady_clock::now();
+                optiq_mem::gate second(size_t(64) << 20, "second", true);
+                const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                releaser.join();
+                check(second.ok() && waited < 0.9, "a release should let the waiting holder in");
+            }
+            optiq_mem::shed();
+            const std::string line = optiq_mem::report();
+            check(line.find("memory: resident anon") == 0 && line.find("available") != std::string::npos, "the report is malformed");
+            optiq_storage_detail::trim_pool();
+            check(optiq_storage_detail::ram_used() == 0, "RAM reservation leaked");
+            // the monitor declares the memory exhausted after OPTIQ_RAM_ABORT_S (set to 1 here) below a quarter of the reserve
+            for (int i = 0; i < 40 && !optiq_mem::exhausted().load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            bool stopped = false;
+            try { optiq_mem::check_exhausted(); } catch (const std::runtime_error &) { stopped = true; }
+            check(stopped, "the exhausted memory should stop the run");
+            printf("storage pressure: reserve respected, gate order and waits, shed, report and the stop OK\n");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "stress") {   // the pool, the gates and the shedding at the same time (run it under TSan)
+            setenv("OPTIQ_RAM_MB", "4096", 1);
+            optiq_mem::init();
+            std::atomic<bool> go{true};
+            std::atomic<long> done{0};
+            std::vector<std::thread> workers;
+            for (int w = 0; w < 3; ++w) workers.emplace_back([&, w] {
+                std::mt19937 rng(w);
+                while (go.load()) {
+                    const size_t mib = 270 + rng() % 40;                    // pooled sizes: 256 MiB and more
+                    optiq_buffer<unsigned char> b(mib << 20, 3);
+                    check(b[(mib << 20) - 1] == 3, "stress buffer corrupted");
+                    ++done;
+                }
+            });
+            workers.emplace_back([&] { while (go.load()) { optiq_mem::shed(); std::this_thread::sleep_for(std::chrono::milliseconds(3)); } });
+            workers.emplace_back([&] { while (go.load()) { optiq_mem::gate g(size_t(8) << 20, "stress", false); std::this_thread::sleep_for(std::chrono::milliseconds(1)); } });
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            go = false;
+            for (auto & w : workers) w.join();
+            optiq_storage_detail::trim_pool();
+            check(optiq_storage_detail::ram_used() == 0, "RAM reservation leaked");
+            printf("storage stress: %ld buffers through the pool while it was shed and gates came and went OK\n", done.load());
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "ceiling") {     // a ceiling below the size of the buffer: it goes to a file
+            setenv("OPTIQ_RAM_MB", "4096", 1);
+            setenv("OPTIQ_RAM_CEILING_MB", "100", 1);
+            optiq_mem::init();
+            optiq_buffer<unsigned char> big(size_t(300) << 20, 7);
+            check(big.file_backed() && big[(size_t(300) << 20) - 1] == 7, "a buffer above the ceiling should be file backed");
+            check(optiq_mem::ceiling() == (size_t(100) << 20), "the ceiling is not the one asked for");
+            optiq_mem::gate first(size_t(64) << 20, "first");
+            optiq_mem::gate second(size_t(64) << 20, "second", false);
+            check(first.ok() && !second.ok(), "the second holder would cross the ceiling");
+            first.release();
+            printf("storage ceiling: a buffer and a reservation above the ceiling are refused OK\n");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "evict") {
+            // A claim refused for the ceiling while a block sits in the pool: the pool is given back and the claim is made again
+            // at once, with the footprint read again (read from the 100 ms cache it would still count the pooled block, and the
+            // buffer would go to a file).
+            setenv("OPTIQ_RAM_MB", "4096", 1);
+            setenv("OPTIQ_RAM_RESERVE_MB", "64", 1);
+            setenv("OPTIQ_RAM_ABORT_S", "0", 1);
+            const size_t base = optiq_mem::process_rss();
+            setenv("OPTIQ_RAM_CEILING_MB", std::to_string((base >> 20) + 700).c_str(), 1);
+            const size_t pooled_size = size_t(300) << 20, wanted = size_t(500) << 20;
+            { optiq_buffer<unsigned char> a(pooled_size, 2); check(!a.file_backed(), "the first block should be in RAM"); }   // pooled, still resident
+            check(optiq_storage_detail::pool_bytes().load() >= pooled_size, "the freed block should be pooled");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));     // the cached footprint is old: the refusal below reads it fresh
+            optiq_buffer<unsigned char> b(wanted, 4);                   // too big for the pooled block; 300 + 500 MiB is above the ceiling
+            check(!b.file_backed(), "the pool should have been given back and the buffer put in RAM");
+            check(b[wanted - 1] == 4, "the buffer is corrupted");
+            printf("storage evict: a claim above the ceiling takes the room of the pool and stays in RAM OK\n");
+            return 0;
+        }
         setenv("OPTIQ_RAM_MB", disk ? "0" : pool ? "1024" : "4", 1);
         const auto descriptors = [] {
             return std::distance(std::filesystem::directory_iterator("/proc/self/fd"), std::filesystem::directory_iterator{});
