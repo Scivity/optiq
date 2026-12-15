@@ -1,17 +1,18 @@
-// optiq-quality: how far quantized models are from the reference, three numbers, lower is better. See docs/optiq-quality.md.
+// optiq-quality: how far quantized models are from the reference, position by position. See docs/optiq-quality.md.
 //
-//   optiq-quality --ref-model model-bf16.gguf -m model-Q4_K_M.gguf [-m model-Q8_0.gguf ...] -f corpus.txt
+//   optiq-quality --ref-model model-bf16.gguf -m model-Q4_K_M.gguf [-m model-Q8_0.gguf ...] [-f corpus.txt | --prompts file]
 //
-// The reference model takes n-seq windows of `prefix` tokens from the corpus and continues each greedily for `gen` tokens; what it
-// puts out at those positions (the logits, the state before the vocabulary, the room of the state) is kept in a file next to the
-// run (--ref names it) and reused by the next run on the same corpus. Every model given with -m is run on the same tokens and
-// compared with it at every position. One model: the full output of the run. Several: the two tables.
+// The reference model continues each prefix greedily for `gen` tokens (the built-in chat prompts, the prompts of a file, or n-seq windows of
+// `prefix` tokens of a corpus) and stops at its end token; what it puts out at those positions (the state before the vocabulary and the room of
+// the state, from which the logits follow) is kept in a file (--ref names it) that a later run uses without the reference model. Every model
+// given with -m is run on the same tokens and compared with it at every position. One model: the full output of the run. Several: the tables.
 //
-// TV     the probability that the model picks another token than the reference at a position: 0.5 * sum |p - q|, the mean over the
-//        positions, in percent.
-// CVaR   the same TV in the worst 1 % of the positions.
+// TV     the probability that the model picks another token than the reference at a position: 0.5 * sum |p - q|.
+// CVaR   the mean of the worst 10 % and 1 % of the TV over the positions.
 // LDD    logit distance delta: the move of the state before the vocabulary over its room to the nearest decision boundary,
 //        |h' - h| / rho with rho = min_j (z_a - z_j) / |u_a - u_j|, as the geometric mean over the positions.
+// Answer nats and the geometric means of TV and CVaR (x): -ln(1 - TV) per position, summed over an answer or averaged.
+// Every prompt weighs one, whatever the length of its answer.
 
 #include "arg.h"
 #include "chat.h"
@@ -22,14 +23,18 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 #include "default-prompts.h"
+#include "quality-stats.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cerrno>
 #include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <functional>
 #include <numeric>
 #include <unistd.h>
@@ -38,7 +43,40 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char ** environ;
+#endif
+
 static const char MAGIC[8] = { 'Q', 'L', 'T', 'Y', 'R', 'E', 'F', '8' };
+static const char SIZE_MAGIC[8] = { 'Q', 'R', 'E', 'F', 'S', 'I', 'Z', 'E' };
+
+struct reference_size {
+    uint64_t bytes = 0, parameters = 0;
+};
+
+// Optional footer: old QLTYREF8 readers stop after the sequences and ignore it.
+static bool read_reference_size(const std::string & path, reference_size & size) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f || f.tellg() < std::streamoff(24)) { return false; }
+    f.seekg(-24, std::ios::end);
+    char magic[8];
+    reference_size found;
+    if (!f.read(magic, 8) || memcmp(magic, SIZE_MAGIC, 8) ||
+        !f.read((char *) &found.bytes, sizeof found.bytes) ||
+        !f.read((char *) &found.parameters, sizeof found.parameters) || !found.bytes || !found.parameters) { return false; }
+    size = found;
+    return true;
+}
+
+static void write_reference_size(std::ostream & f, const reference_size & size) {
+    f.write(SIZE_MAGIC, 8);
+    f.write((const char *) &size.bytes, sizeof size.bytes);
+    f.write((const char *) &size.parameters, sizeof size.parameters);
+}
 
 struct options {
     std::string ref_model, ref, out, prompts;
@@ -80,6 +118,50 @@ static std::string base_name(const std::string & path) {
     if (b.size() > 5 && b.substr(b.size() - 5) == ".gguf") { b.resize(b.size() - 5); }
     return b;
 }
+
+// "1 h 12 m", "5 m 20 s": the time left of a loop that has done `done` of `total` in `elapsed` seconds
+static std::string eta_text(double elapsed, int done, int total) {
+    const long left = done > 0 ? (long) (elapsed / done * (total - done)) : 0;
+    char buf[64];
+    if (left >= 3600) { snprintf(buf, sizeof buf, "%ld h %02ld m", left / 3600, left % 3600 / 60); }
+    else              { snprintf(buf, sizeof buf, "%ld m %02ld s", left / 60, left % 60); }
+    return buf;
+}
+
+static double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The state that the last layer hands to the output matrix is the node result_norm of the graph. It is taken from there (an eval
+// callback) and not from llama_get_embeddings: for a model whose graph carries a wider state than the one the output matrix reads
+// (the hyper-connections of qwen4exp, n_embd_out = 4 n_embd) the embeddings of the context are not that vector. One row for every
+// token the graph computed the norm of.
+struct state_capture {
+    std::vector<float> data;
+    int width = 0, rows = 0;
+    void reset() { data.clear(); width = 0; rows = 0; }
+    // the state of the i-th output of the last decode, or of its batch position `pos` when the norm was computed for every token
+    const float * of(int output, int pos, int n_tokens) const {
+        const int row = rows == n_tokens ? pos : output;
+        return row >= 0 && row < rows ? &data[(size_t) row * width] : nullptr;
+    }
+    const float * last() const { return rows > 0 ? &data[(size_t) (rows - 1) * width] : nullptr; }
+};
+
+static bool state_callback(struct ggml_tensor * t, bool ask, void * user) {
+    if (strcmp(t->name, "result_norm") != 0) { return ask ? false : true; }
+    if (ask) { return true; }
+    auto * c = static_cast<state_capture *>(user);
+    const size_t n = (size_t) ggml_nelements(t);
+    const size_t at = c->data.size();
+    c->data.resize(at + n);
+    ggml_backend_tensor_get(t, c->data.data() + at, 0, n * sizeof(float));
+    c->width = (int) t->ne[0];
+    c->rows += (int) t->ne[1];
+    return true;
+}
+
+static state_capture g_state;
 
 static void clear_cache(llama_context * ctx) { llama_memory_clear(llama_get_memory(ctx), true); }
 
@@ -264,11 +346,11 @@ static void softmax(const float * z, int V, std::vector<double> & p) {
 static int make_reference(llama_context * ctx, const llama_model * model, const std::string & text, uint64_t key, const options & o) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int V = llama_vocab_n_tokens(vocab);
-    const int D = llama_model_n_embd_out(model);
     const bool add_bos = llama_vocab_get_add_bos(vocab);
     output_matrix u;
     if (!load_output_matrix(model, u)) { return 1; }
-    if (u.V != V || u.D != D) { LOG_ERR("the output matrix is %d x %d, the model has %d tokens and a state of %d\n", u.V, u.D, V, D); return 1; }
+    const int D = u.D;                      // the state is as wide as the rows of the output matrix
+    if (u.V != V) { LOG_ERR("the output matrix has %d rows, the model %d tokens\n", u.V, V); return 1; }
 
     // what the reference continues: windows of the corpus, all of --prefix tokens, or chat prompts (one a line), each as the model's
     // template renders it up to the start of the answer, of any length up to --prefix
@@ -329,10 +411,11 @@ static int make_reference(llama_context * ctx, const llama_model * model, const 
         batch.clear();
         const std::vector<llama_token> & w = prefixes[0];
         for (int k = 0; k < (int) w.size(); ++k) { batch.add(w[k], k, 0, k == (int) w.size() - 1); }
+        g_state.reset();
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) { LOG_ERR("decode failed\n"); return 1; }
         const float * z = llama_get_logits_ith(ctx, -1);
-        const float * h = llama_get_embeddings_ith(ctx, -1);
-        if (!h) { LOG_ERR("the context gives no hidden state\n"); return 1; }
+        const float * h = g_state.last();
+        if (!h || g_state.width != D) { LOG_ERR("no state of %d numbers in the graph (the node result_norm has %d)\n", D, g_state.width); return 1; }
         std::vector<float> zp(V);
         double worst = 0;
         for (int i = 0; i < V; ++i) {
@@ -373,18 +456,24 @@ static int make_reference(llama_context * ctx, const llama_model * model, const 
     // A confident position keeps a few tokens, a flat one thousands. (Only when the logits are not projected.)
     std::vector<int32_t> count(o.gen), idx, order(V);
     std::vector<float> val, lse(o.gen), hidden((size_t) o.gen * D), rho(o.gen);
+    const auto t_ref = std::chrono::steady_clock::now();
     for (int s = 0; s < n_seq; ++s) {
         const std::vector<llama_token> & prefix = prefixes[s];
         const int plen = (int) prefix.size();
-        std::vector<llama_token> gen(o.gen);
+        std::vector<llama_token> gen(o.gen, 0);
+        std::fill(count.begin(), count.end(), 0);
+        std::fill(lse.begin(), lse.end(), 0.0f);
+        std::fill(hidden.begin(), hidden.end(), 0.0f);
+        std::fill(rho.begin(), rho.end(), 0.0f);
         clear_cache(ctx);
         batch.clear();
         for (int k = 0; k < plen; ++k) { batch.add(prefix[k], k, 0, k == plen - 1); }
+        g_state.reset();
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) { LOG_ERR("decode failed\n"); return 1; }
         for (int j = 0; j < o.gen; ++j) {
             const float * z = llama_get_logits_ith(ctx, -1);
-            const float * h = llama_get_embeddings_ith(ctx, -1);
-            if (!h) { LOG_ERR("the context gives no hidden state\n"); return 1; }
+            const float * h = g_state.last();
+            if (!h || g_state.width != D) { LOG_ERR("no state of %d numbers in the graph\n", D); return 1; }
             memcpy(&hidden[(size_t) j * D], h, sizeof(float) * D);
             int a = 0;
             for (int i = 1; i < V; ++i) { if (z[i] > z[a]) { a = i; } }
@@ -406,9 +495,10 @@ static int make_reference(llama_context * ctx, const llama_model * model, const 
             }
             rho[j] = (float) room(z, V, u, &a);
             gen[j] = (llama_token) a;
-            if (j + 1 == o.gen) { break; }
+            if (j + 1 == o.gen || llama_vocab_is_eog(vocab, (llama_token) a)) { break; }     // the answer ends with its end token; what is after it is not measured
             batch.clear();
             batch.add(gen[j], plen + j, 0, true);
+            g_state.reset();
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) { LOG_ERR("decode failed\n"); return 1; }
         }
         const int32_t pl = plen;
@@ -425,22 +515,19 @@ static int make_reference(llama_context * ctx, const llama_model * model, const 
         f.write((const char *) rho.data(), sizeof(float) * rho.size());
         idx.clear();
         val.clear();
-        LOG_INF("reference sequence %d / %d\n", s + 1, n_seq);
+        LOG_INF("reference sequence %d / %d, %.1f s each, left %s\n", s + 1, n_seq, seconds_since(t_ref) / (s + 1), eta_text(seconds_since(t_ref), s + 1, n_seq).c_str());
     }
+    write_reference_size(f, { llama_model_size(model), llama_model_n_params(model) });
+    if (!f) { LOG_ERR("cannot finish reference %s\n", o.ref.c_str()); return 1; }
     return 0;
 }
 
 // ---------------------------------------------------------------- one position
 
-struct position {
-    int seq, pos, flip;
-    double tv, ldd, move, rho, margin, dp, p_rest;
-};
-
 // the reference gives the K largest logits (tokens, values) and the log of the sum of exp over the vocabulary; the model under test
 // gives all its logits. TV is summed over the K tokens, and the rest of the vocabulary counts by its mass: |q_rest - p_rest|, which is
-// the sum over the rest when both put their mass on the same tokens, and p_rest (below 1e-4 for K = 4096) is what it can be off by
-static position compare(const int32_t * idx, const float * val, float lse, int K, const float * zq, int V, const float * h, const float * hq, int D,
+// the sum over the rest when both put their mass on the same tokens, and p_rest (at most --ref-tail) is what it can be off by
+static position compare_truncated(const int32_t * idx, const float * val, float lse, int K, const float * zq, int V, const float * h, const float * hq, int D,
                         double rho, std::vector<double> & q) {
     position r{};
     softmax(zq, V, q);
@@ -470,7 +557,7 @@ static position compare(const int32_t * idx, const float * val, float lse, int K
 }
 
 // the reference's logits are all there (projected from its states): TV over the whole vocabulary
-static position compare_full(const float * z, const float * zq, int V, const float * h, const float * hq, int D, double rho,
+static position compare_projected(const float * z, const float * zq, int V, const float * h, const float * hq, int D, double rho,
                              std::vector<double> & p, std::vector<double> & q) {
     position r{};
     softmax(z, V, p);
@@ -496,48 +583,6 @@ static position compare_full(const float * z, const float * zq, int V, const flo
 }
 
 // ---------------------------------------------------------------- the statistics
-
-static double mean_of(const std::vector<position> & P, double position::*f) {
-    double t = 0;
-    for (const auto & p : P) { t += p.*f; }
-    return P.empty() ? 0 : t / P.size();
-}
-
-// the mean of the largest `frac` of the values
-static double cvar_of(const std::vector<position> & P, double position::*f, double frac) {
-    std::vector<double> v;
-    v.reserve(P.size());
-    for (const auto & p : P) { v.push_back(p.*f); }
-    std::sort(v.begin(), v.end());
-    const size_t k = std::max<size_t>(1, (size_t) std::ceil(frac * v.size()));
-    return std::accumulate(v.end() - k, v.end(), 0.0) / k;
-}
-
-static double geomean_of(const std::vector<position> & P, double position::*f) {
-    double t = 0;
-    for (const auto & p : P) { t += std::log(std::max(p.*f, 1e-12)); }
-    return P.empty() ? 0 : std::exp(t / P.size());
-}
-
-static double quantile_of(const std::vector<position> & P, double position::*f, double q) {
-    std::vector<double> v;
-    for (const auto & p : P) { v.push_back(p.*f); }
-    std::sort(v.begin(), v.end());
-    return v.empty() ? 0 : v[std::min(v.size() - 1, (size_t) (q * v.size()))];
-}
-
-// the move of the reference's token over the positions where the model kept it: kind 0 the mean of the size of the move, 1 root mean
-// square, 2 the mean of the lowest 1 % (the worst losses of confidence), in percentage points of probability
-static double kept_dp(const std::vector<position> & P, int kind) {
-    std::vector<double> v;
-    for (const auto & r : P) { if (!r.flip) { v.push_back(100 * r.dp); } }
-    if (v.empty()) { return 0; }
-    if (kind == 0) { double t = 0; for (double x : v) { t += std::fabs(x); } return t / v.size(); }
-    if (kind == 1) { double t = 0; for (double x : v) { t += x * x; } return std::sqrt(t / v.size()); }
-    std::sort(v.begin(), v.end());
-    const size_t k = std::max<size_t>(1, (size_t) std::ceil(0.01 * v.size()));
-    return std::accumulate(v.begin(), v.begin() + k, 0.0) / k;
-}
 
 // the error of a statistic over the sequences (the positions of a sequence are not independent)
 template <class F>
@@ -565,7 +610,9 @@ struct result {
     double gib = 0, bpw = 0;
     size_t n = 0, flips = 0, hard = 0, hard_n = 0;
     double tv = 0, tv_sd = 0, cvar = 0, cvar_sd = 0, cvar10 = 0, cvar10_sd = 0, ldd = 0, ldd_sd = 0, same = 0, same_sd = 0, dp = 0, dp_sd = 0, dp_c1 = 0;
+    double tv_geo = 0, tv_geo_sd = 0, cvar10_geo = 0, cvar10_geo_sd = 0, cvar1_geo = 0, cvar1_geo_sd = 0, answer = 0, answer_sd = 0;      // the same TV as the geometric mean of the overlap, in x
     long optiq = 0;
+    int n_seq = 0, preserved = 0;
 };
 
 // ---------------------------------------------------------------- one model against the reference
@@ -583,8 +630,8 @@ static int evaluate(llama_context * ctx, const llama_model * model, const std::s
     }
     const int V = hdr[0], prefix = hdr[1], gen = hdr[2], n_seq = hdr[3], D = hdr[4];
     const bool projected = hdr[5] == 1;
-    if (V != llama_vocab_n_tokens(vocab) || D != llama_model_n_embd_out(model)) {
-        LOG_ERR("%s has %d tokens and a state of %d, the reference %d and %d\n", label.c_str(), llama_vocab_n_tokens(vocab), llama_model_n_embd_out(model), V, D);
+    if (V != llama_vocab_n_tokens(vocab)) {
+        LOG_ERR("%s has %d tokens, the reference %d\n", label.c_str(), llama_vocab_n_tokens(vocab), V);
         return 1;
     }
     std::ofstream out;
@@ -598,6 +645,7 @@ static int evaluate(llama_context * ctx, const llama_model * model, const std::s
     std::vector<int32_t> count(gen), idx;
     std::vector<float> val, lse(gen), href((size_t) gen * D), rho(gen), zref;
     std::vector<double> p, q;
+    const auto t_eval = std::chrono::steady_clock::now();
     projector proj;
     if (projected) {
         int32_t type;
@@ -628,23 +676,33 @@ static int evaluate(llama_context * ctx, const llama_model * model, const std::s
         f.read((char *) href.data(), sizeof(float) * href.size());
         f.read((char *) rho.data(), sizeof(float) * rho.size());
         if (!f) { LOG_ERR("the reference file is short\n"); return 1; }
+        // the answer of the reference ends at its first end token (included: the position that predicts it is measured); a file made
+        // before the reference stopped there has tokens after it, which are not part of the answer
+        int valid = gen;
+        for (int j = 0; j < gen; ++j) { if (llama_vocab_is_eog(vocab, gen_tok[j])) { valid = j + 1; break; } }
         if (projected) { proj.run(href.data(), zref.data()); }       // the reference's logits: its states through the output matrix, in one batch
         clear_cache(ctx);
         // the prefix and the reference's own continuation, up to the token that predicts its last position
         batch.clear();
-        const int n_tok = plen + gen - 1;
+        const int n_tok = plen + valid - 1;
         for (int k = 0; k < n_tok; ++k) {
             batch.add(k < plen ? prefix_tok[k] : gen_tok[k - plen], k, 0, k >= plen - 1);
         }
+        g_state.reset();
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) { LOG_ERR("decode failed\n"); return 1; }
+        if (g_state.width != D) { LOG_ERR("%s: the state in the graph has %d numbers, the reference %d\n", label.c_str(), g_state.width, D); return 1; }
         size_t at = 0;
-        for (int j = 0; j < gen; ++j) {
+        for (int j = 0; j < valid; ++j) {
             const float * zq = llama_get_logits_ith(ctx, plen - 1 + j);
-            const float * hq = llama_get_embeddings_ith(ctx, plen - 1 + j);
-            position r = projected ? compare_full(&zref[(size_t) j * V], zq, V, &href[(size_t) j * D], hq, D, rho[j], p, q)
-                                   : compare(&idx[at], &val[at], lse[j], count[j], zq, V, &href[(size_t) j * D], hq, D, rho[j], q);
+            const float * hq = g_state.of(j, plen - 1 + j, n_tok);
+            if (!hq) { LOG_ERR("no state for the position %d\n", j); return 1; }
+            position r = projected ? compare_projected(&zref[(size_t) j * V], zq, V, &href[(size_t) j * D], hq, D, rho[j], p, q)
+                                   : compare_truncated(&idx[at], &val[at], lse[j], count[j], zq, V, &href[(size_t) j * D], hq, D, rho[j], q);
             if (!projected) { at += count[j]; }
             r.seq = s; r.pos = j;
+            r.weight = 1.0 / valid;                         // every prompt weighs one, whatever the length of its answer
+            r.lost = std::max(-r.dp, 0.0);
+            r.nll = overlap_nll(r.tv);
             P.push_back(r);
             if (out.is_open()) {
                 char line[256];
@@ -652,35 +710,31 @@ static int evaluate(llama_context * ctx, const llama_model * model, const std::s
                 out << line;
             }
         }
-        LOG_INF("%s: sequence %d / %d\n", label.c_str(), s + 1, n_seq);
+        LOG_INF("%s: sequence %d / %d, %.1f s each, left %s\n", label.c_str(), s + 1, n_seq, seconds_since(t_eval) / (s + 1), eta_text(seconds_since(t_eval), s + 1, n_seq).c_str());
     }
 
-    auto tv_mean = [](const std::vector<position> & v) { return 100 * mean_of(v, &position::tv); };
-    auto tv_c1   = [](const std::vector<position> & v) { return 100 * cvar_of(v, &position::tv, 0.01); };
-    auto tv_c01  = [](const std::vector<position> & v) { return 100 * cvar_of(v, &position::tv, 0.001); };
-    auto tv_c10  = [](const std::vector<position> & v) { return 100 * cvar_of(v, &position::tv, 0.10); };
-    auto ldd_geo = [](const std::vector<position> & v) { return geomean_of(v, &position::ldd); };
-    auto ldd_c1  = [](const std::vector<position> & v) { return cvar_of(v, &position::ldd, 0.01); };
-    auto same    = [](const std::vector<position> & v) {
-        double t = 0;
-        for (const auto & r : v) { t += !r.flip; }
-        return v.empty() ? 0.0 : 100 * t / v.size();
-    };
-    auto below   = [](const std::vector<position> & v) {
-        double t = 0;
-        for (const auto & r : v) { t += r.ldd < 1; }
-        return v.empty() ? 0.0 : 100 * t / v.size();
-    };
-    auto dp_mean = [](const std::vector<position> & v) { return kept_dp(v, 0); };
-    auto dp_rms  = [](const std::vector<position> & v) { return kept_dp(v, 1); };
-    auto dp_c1   = [](const std::vector<position> & v) { return kept_dp(v, 2); };
+    auto tv_mean = [](const std::vector<position> & v) { return 100 * weighted_mean(v, &position::tv); };
+    auto tv_cvar1   = [](const std::vector<position> & v) { return 100 * weighted_cvar(v, &position::tv, 0.01); };
+    auto tv_cvar01  = [](const std::vector<position> & v) { return 100 * weighted_cvar(v, &position::tv, 0.001); };
+    auto tv_cvar10  = [](const std::vector<position> & v) { return 100 * weighted_cvar(v, &position::tv, 0.10); };
+    auto geo_tv    = [](const std::vector<position> & v) { return std::exp(weighted_mean(v, &position::nll)); };
+    auto geo_cvar10 = [](const std::vector<position> & v) { return std::exp(weighted_cvar(v, &position::nll, 0.10)); };
+    auto answer_cost = [](const std::vector<position> & v) { return answer_nats(v); };
+    auto geo_cvar1  = [](const std::vector<position> & v) { return std::exp(weighted_cvar(v, &position::nll, 0.01)); };
+    auto ldd_geo = [](const std::vector<position> & v) { return weighted_geomean(v, &position::ldd); };
+    auto ldd_cvar1  = [](const std::vector<position> & v) { return weighted_cvar(v, &position::ldd, 0.01); };
+    auto same_top    = [](const std::vector<position> & v) { return 100 - flip_percent(v); };
     auto sd = [&](auto fn) { return bootstrap_sd(P, n_seq, fn); };
-    auto qt = [&](double position::*fld, double x) { return quantile_of(P, fld, x); };
+    auto qt = [&](double position::*fld, double x) { return weighted_quantile(P, fld, x); };
 
     size_t flips = 0, hard = 0, hard_n = 0, flips_below = 0;
+    std::vector<bool> confident_flip(n_seq, false);
     for (const auto & r : P) {
         flips += r.flip;
-        if (r.margin >= 1.0) { ++hard_n; hard += r.flip; }
+        if (r.margin >= 1.0) {
+            ++hard_n; hard += r.flip;
+            if (r.flip) { confident_flip[r.seq] = true; }
+        }
         flips_below += r.ldd < 1 && r.flip;
     }
     const quantizer_info qi = read_quantizer(model);
@@ -689,16 +743,22 @@ static int evaluate(llama_context * ctx, const llama_model * model, const std::s
     res.gib = (double) llama_model_size(model) / (1024.0 * 1024.0 * 1024.0);
     res.bpw = 8.0 * (double) llama_model_size(model) / (double) llama_model_n_params(model);
     res.n = P.size(); res.flips = flips; res.hard = hard; res.hard_n = hard_n;
+    res.n_seq = n_seq;
+    res.preserved = (int) std::count(confident_flip.begin(), confident_flip.end(), false);
     res.tv = tv_mean(P);   res.tv_sd = sd(tv_mean);
-    res.cvar = tv_c1(P);   res.cvar_sd = sd(tv_c1);
-    res.cvar10 = tv_c10(P); res.cvar10_sd = sd(tv_c10);
+    res.cvar = tv_cvar1(P);   res.cvar_sd = sd(tv_cvar1);
+    res.cvar10 = tv_cvar10(P); res.cvar10_sd = sd(tv_cvar10);
+    res.tv_geo = geo_tv(P);     res.tv_geo_sd = sd(geo_tv);
+    res.cvar10_geo = geo_cvar10(P); res.cvar10_geo_sd = sd(geo_cvar10);
+    res.cvar1_geo = geo_cvar1(P);   res.cvar1_geo_sd = sd(geo_cvar1);
+    res.answer = answer_cost(P); res.answer_sd = sd(answer_cost);
     res.ldd = ldd_geo(P);  res.ldd_sd = sd(ldd_geo);
-    res.same = same(P);    res.same_sd = sd(same);
-    res.dp = dp_mean(P);   res.dp_sd = sd(dp_mean); res.dp_c1 = dp_c1(P);
+    res.same = same_top(P);    res.same_sd = sd(same_top);
+    res.dp = mean_abs_dp(P);   res.dp_sd = sd(mean_abs_dp); res.dp_c1 = worst_lost_dp(P);
     res.optiq = qi.optiq ? qi.tensors : 0L;
 
     if (!detail) { return 0; }
-    printf("\n====== optiq-quality: %s against %d sequences x %d positions = %zu positions, prefix %d tokens ======\n", label.c_str(), n_seq, gen, P.size(), prefix);
+    printf("\n====== optiq-quality: %s against %d sequences, up to %d positions each (the answer ends at its end token) = %zu positions, prefix %d tokens ======\n", label.c_str(), n_seq, gen, P.size(), prefix);
     if (qi.optiq) {
         printf("Quantizer     : OptiQ (version %s), %ld tensors with searched rows [%s]%s%s\n", qi.version.c_str(), qi.tensors, qi.types.c_str(),
                qi.repo.empty() ? "" : ", ", qi.repo.c_str());
@@ -709,17 +769,21 @@ static int evaluate(llama_context * ctx, const llama_model * model, const std::s
     printf("CVaR 10%% TV   : %9.4f \xc2\xb1 %8.4f %%\n", res.cvar10, res.cvar10_sd);
     printf("CVaR 1%% TV    : %9.4f \xc2\xb1 %8.4f %%\n", res.cvar, res.cvar_sd);
     printf("Geomean LDD   : %9.4f \xc2\xb1 %8.4f x\n", res.ldd, res.ldd_sd);
+    printf("TV x          : %9.4f \xc2\xb1 %8.4f x\n", res.tv_geo, res.tv_geo_sd);
+    printf("CVaR 10%% TV x : %9.4f \xc2\xb1 %8.4f x\n", res.cvar10_geo, res.cvar10_geo_sd);
+    printf("CVaR 1%% TV x  : %9.4f \xc2\xb1 %8.4f x\n", res.cvar1_geo, res.cvar1_geo_sd);
+    printf("Answer nats   : %9.4f \xc2\xb1 %8.4f   (e^-x is the chance that an answer stays on the reference's path)\n", res.answer, res.answer_sd);
     if (projected) {
         printf("Reference     : the logits are its states through the output matrix, all of them\n");
     } else {
-        printf("Reference tail: what the reference left out of a position is at most %.6f of its mass (mean %.6f); that bounds the error of TV\n", quantile_of(P, &position::p_rest, 1.0), mean_of(P, &position::p_rest));
+        printf("Reference tail: what the reference left out of a position is at most %.6f of its mass (mean %.6f); that bounds the error of TV\n", weighted_quantile(P, &position::p_rest, 1.0), weighted_mean(P, &position::p_rest));
     }
 
     printf("\n====== TV, the chance of another token (%%) ======\n");
     printf("Mean    TV    : %9.4f \xc2\xb1 %8.4f\n", res.tv, res.tv_sd);
     printf("CVaR 10%% TV   : %9.4f \xc2\xb1 %8.4f\n", res.cvar10, res.cvar10_sd);
     printf("CVaR 1%% TV    : %9.4f \xc2\xb1 %8.4f\n", res.cvar, res.cvar_sd);
-    printf("CVaR 0.1%% TV  : %9.4f \xc2\xb1 %8.4f\n", tv_c01(P), sd(tv_c01));
+    printf("CVaR 0.1%% TV  : %9.4f \xc2\xb1 %8.4f\n", tv_cvar01(P), sd(tv_cvar01));
     printf("Maximum TV    : %9.4f\n", 100 * qt(&position::tv, 1.0));
     printf("99.9%%   TV    : %9.4f\n", 100 * qt(&position::tv, 0.999));
     printf("99.0%%   TV    : %9.4f\n", 100 * qt(&position::tv, 0.99));
@@ -728,46 +792,127 @@ static int evaluate(llama_context * ctx, const llama_model * model, const std::s
 
     printf("\n====== LDD, the move of the state over its room (x) ======\n");
     printf("Geomean LDD   : %9.4f \xc2\xb1 %8.4f\n", res.ldd, res.ldd_sd);
-    printf("CVaR 1%% LDD   : %9.4f \xc2\xb1 %8.4f\n", ldd_c1(P), sd(ldd_c1));
+    printf("CVaR 1%% LDD   : %9.4f \xc2\xb1 %8.4f\n", ldd_cvar1(P), sd(ldd_cvar1));
     printf("Maximum LDD   : %9.4f\n", qt(&position::ldd, 1.0));
     printf("99.9%%   LDD   : %9.4f\n", qt(&position::ldd, 0.999));
     printf("99.0%%   LDD   : %9.4f\n", qt(&position::ldd, 0.99));
     printf("90.0%%   LDD   : %9.4f\n", qt(&position::ldd, 0.90));
     printf("Median  LDD   : %9.4f\n", qt(&position::ldd, 0.5));
-    printf("LDD below 1   : %9.4f \xc2\xb1 %8.4f %%   (changed the token: %zu)\n", below(P), sd(below), flips_below);
+    printf("LDD below 1   : %9.4f \xc2\xb1 %8.4f %%   (changed the token: %zu)\n", share_inside_room(P), sd(share_inside_room), flips_below);
 
     printf("\n====== Token statistics ======\n");
     printf("Same top token: %9.4f \xc2\xb1 %8.4f %%\n", res.same, res.same_sd);
     printf("Flipped tokens: %zu of %zu\n", flips, P.size());
     printf("  with a reference margin of 1 nat or more: %zu of %zu\n", hard, hard_n);
-    printf("\n====== \xce\x94p of the reference's token where the model kept it (percentage points) ======\n");
+    printf("\n====== \xce\x94p of the reference's token, every position of the answer (percentage points; the CVaR is the worst 1 %% of the probability lost) ======\n");
     printf("Mean   |\xce\x94p|   : %9.4f \xc2\xb1 %8.4f\n", res.dp, res.dp_sd);
-    printf("RMS     \xce\x94p    : %9.4f \xc2\xb1 %8.4f\n", dp_rms(P), sd(dp_rms));
-    printf("CVaR 1%% \xce\x94p    : %9.4f \xc2\xb1 %8.4f   (the worst 1%% losses)\n", res.dp_c1, sd(dp_c1));
+    printf("RMS     \xce\x94p    : %9.4f \xc2\xb1 %8.4f\n", rms_dp(P), sd(rms_dp));
+    printf("CVaR 1%% \xce\x94p    : %9.4f \xc2\xb1 %8.4f   (the worst 1%% losses)\n", res.dp_c1, sd(worst_lost_dp));
+    printf("preserved continuations: %s %d / %d\n", res.label.c_str(), res.preserved, res.n_seq);
     return 0;
 }
 
-// ---------------------------------------------------------------- the two tables
+// ---------------------------------------------------------------- the tables
 
-static void print_tables(const std::vector<result> & rows) {
+static void print_tables(const std::vector<result> & rows, FILE * out = stdout) {
     size_t w = 5;
     for (const auto & r : rows) { w = std::max(w, r.label.size()); }
-    printf("\n====== optiq-quality: %zu positions per model, TV and CVaR in %%, LDD in x, lower is better ======\n", rows[0].n);
-    printf("%-*s %-12s %8s %7s  %17s  %17s  %17s  %19s  %15s\n", (int) w, "model", "quantizer", "GiB", "bpw", "Mean TV", "CVaR 10% TV", "CVaR 1% TV", "Geomean LDD", "Same top %");
+    fprintf(out, "\n====== optiq-quality: %zu positions per model, TV and CVaR in %%, LDD in x, lower is better ======\n", rows[0].n);
+    fprintf(out, "%-*s %-12s %8s %7s  %17s  %17s  %17s  %19s  %15s\n", (int) w, "model", "quantizer", "GiB", "bpw", "Mean TV", "CVaR 10% TV", "CVaR 1% TV", "Geomean LDD", "Same top %");
     for (const auto & r : rows) {
         char qz[32];
         if (r.optiq > 0) { snprintf(qz, sizeof qz, "OptiQ (%ld)", r.optiq); } else { snprintf(qz, sizeof qz, "stock"); }
-        printf("%-*s %-12s %8.3f %7.3f  %8.4f \xc2\xb1 %6.4f  %8.4f \xc2\xb1 %6.4f  %8.4f \xc2\xb1 %6.4f  %9.4f \xc2\xb1 %7.4f  %7.3f \xc2\xb1 %5.3f\n", (int) w, r.label.c_str(), qz, r.gib, r.bpw,
+        fprintf(out, "%-*s %-12s %8.3f %7.3f  %8.4f \xc2\xb1 %6.4f  %8.4f \xc2\xb1 %6.4f  %8.4f \xc2\xb1 %6.4f  %9.4f \xc2\xb1 %7.4f  %7.3f \xc2\xb1 %5.3f\n", (int) w, r.label.c_str(), qz, r.gib, r.bpw,
                r.tv, r.tv_sd, r.cvar10, r.cvar10_sd, r.cvar, r.cvar_sd, r.ldd, r.ldd_sd, r.same, r.same_sd);
     }
-    printf("\n====== optiq-quality: flipped tokens, and how far the tokens that were not flipped moved (percentage points of probability) ======\n");
-    printf("%-*s  %20s  %17s  %19s  %14s\n", (int) w, "model", "Flipped", "of them margin>=1", "Mean |\xce\x94p|", "CVaR 1% \xce\x94p");
+    fprintf(out, "\n====== optiq-quality: TV as the geometric mean of the overlap 1 - TV, 1 is the reference, in x, lower is better ======\n");
+    fprintf(out, "%-*s  %17s  %17s  %17s  %17s\n", (int) w, "model", "TV x", "CVaR 10% TV x", "CVaR 1% TV x", "Answer nats");
+    for (const auto & r : rows) {
+        fprintf(out, "%-*s  %8.4f \xc2\xb1 %6.4f  %8.4f \xc2\xb1 %6.4f  %8.4f \xc2\xb1 %6.4f  %8.4f \xc2\xb1 %6.4f\n", (int) w, r.label.c_str(), r.tv_geo, r.tv_geo_sd, r.cvar10_geo, r.cvar10_geo_sd, r.cvar1_geo, r.cvar1_geo_sd, r.answer, r.answer_sd);
+    }
+    fprintf(out, "\n====== optiq-quality: flipped tokens, and how far the tokens that were not flipped moved (percentage points of probability) ======\n");
+    fprintf(out, "%-*s  %20s  %17s  %19s  %14s\n", (int) w, "model", "Flipped", "of them margin>=1", "Mean |\xce\x94p|", "CVaR 1% \xce\x94p");
     for (const auto & r : rows) {
         char f1[64], f2[64];
         snprintf(f1, sizeof f1, "%zu / %zu (%.2f %%)", r.flips, r.n, 100.0 * r.flips / r.n);
         snprintf(f2, sizeof f2, "%zu / %zu", r.hard, r.hard_n);
-        printf("%-*s  %20s  %17s  %8.4f \xc2\xb1 %7.4f  %14.4f\n", (int) w, r.label.c_str(), f1, f2, r.dp, r.dp_sd, r.dp_c1);
+        fprintf(out, "%-*s  %20s  %17s  %8.4f \xc2\xb1 %7.4f  %14.4f\n", (int) w, r.label.c_str(), f1, f2, r.dp, r.dp_sd, r.dp_c1);
     }
+    for (const auto & r : rows) {
+        fprintf(out, "preserved continuations: %s %d / %d\n", r.label.c_str(), r.preserved, r.n_seq);
+    }
+}
+
+// The numbers of the image, for the terminal: the six charts and the table of sizes and token changes against the reference (row 00).
+// The chance of a whole answer is tiny, so it is counted per a thousand, a million, ... answers: the first of them that makes the best one 1 or more.
+static void print_image_tables(const std::vector<result> & rows, const reference_size & ref) {
+    size_t w = 5;
+    for (const auto & r : rows) { w = std::max(w, r.label.size()); }
+    double best = 0;
+    for (const auto & r : rows) { best = std::max(best, std::exp(-r.answer)); }
+    double per = 1e3;
+    const char * per_name = "thousand";
+    static const std::pair<double, const char *> units[] = { { 1e6, "million" }, { 1e9, "billion" }, { 1e12, "trillion" }, { 1e15, "quadrillion" } };
+    for (const auto & u : units) { if (best * per >= 1) { break; } per = u.first; per_name = u.second; }
+    char on_path[48];
+    snprintf(on_path, sizeof on_path, "On path per %s", per_name);
+    printf("\n====== the charts of the image ======\n");
+    printf("%-*s  %17s  %19s  %12s  %12s  %9s  %16s\n", (int) w, "model", "Preserved %", on_path, "CVaR 10% TV", "CVaR 1% TV", "LDD", "Confident flips %");
+    for (const auto & r : rows) {
+        char kept[48];
+        snprintf(kept, sizeof kept, "%.2f (%d/%d)", 100.0 * r.preserved / r.n_seq, r.preserved, r.n_seq);
+        fprintf(stdout, "%-*s  %17s  %19.3g  %12.2f  %12.2f  %9.2f  %16.2f\n", (int) w, r.label.c_str(), kept, std::exp(-r.answer) * per, r.cvar10, r.cvar, r.ldd, r.hard_n ? 100.0 * r.hard / r.hard_n : 0.0);
+    }
+    printf("\n====== the table of the image: size and token changes against the reference ======\n");
+    printf("%-*s  %8s  %7s  %24s  %22s  %17s  %20s\n", (int) w, "model", "GiB", "bpw", "Flipped / all", "Flipped / margin>=1", "Preserved", "Worst 1% lost p (pp)");
+    if (ref.bytes) {
+        char kept[48];
+        snprintf(kept, sizeof kept, "100.00 (%d/%d)", rows[0].n_seq, rows[0].n_seq);
+        printf("%-*s  %8.2f  %7.2f  %24s  %22s  %17s  %20s\n", (int) w, "BF16", (double) ref.bytes / (1024.0 * 1024.0 * 1024.0), 8.0 * ref.bytes / ref.parameters, "0.00 % (0)", "0.00 % (0)", kept, "0.00");
+    }
+    for (const auto & r : rows) {
+        char all[64], conf[64], kept[48];
+        snprintf(all, sizeof all, "%.2f %% (%zu)", 100.0 * r.flips / r.n, r.flips);
+        snprintf(conf, sizeof conf, "%.2f %% (%zu)", r.hard_n ? 100.0 * r.hard / r.hard_n : 0.0, r.hard);
+        snprintf(kept, sizeof kept, "%.2f (%d/%d)", 100.0 * r.preserved / r.n_seq, r.preserved, r.n_seq);
+        printf("%-*s  %8.2f  %7.2f  %24s  %22s  %17s  %20.2f\n", (int) w, r.label.c_str(), r.gib, r.bpw, all, conf, kept, -r.dp_c1);
+    }
+}
+
+// The renderer reads the same tables that are printed to the terminal.
+static bool plot_results(const std::vector<result> & rows, const options & o) {
+    const std::string prefix = o.out.empty() ? "optiq-quality" : o.out;
+    const std::string summary = prefix + ".summary.log";
+    const std::string png = prefix + ".png";
+    FILE * f = fopen(summary.c_str(), "w");
+    if (!f) { LOG_ERR("cannot write %s: %s\n", summary.c_str(), strerror(errno)); return false; }
+    reference_size size;
+    if (read_reference_size(o.ref, size)) {
+        fprintf(f, "reference size: %llu bytes, %llu parameters\n", (unsigned long long) size.bytes, (unsigned long long) size.parameters);
+    }
+    print_tables(rows, f);
+    const bool written = !ferror(f);
+    const int closed = fclose(f);
+    if (!written || closed) { LOG_ERR("cannot finish %s\n", summary.c_str()); return false; }
+
+    const char * script = OPTIQ_QUALITY_PLOT_SOURCE;
+    if (!std::ifstream(script).good()) { script = OPTIQ_QUALITY_PLOT_INSTALLED; }
+    const char * command[] = { "python3", script, summary.c_str(), "-o", png.c_str(), nullptr };
+    fflush(stdout);
+#ifdef _WIN32
+    const intptr_t status = _spawnvp(_P_WAIT, command[0], command);
+    const bool ok = status == 0;
+#else
+    pid_t pid;
+    const int error = posix_spawnp(&pid, command[0], nullptr, nullptr, const_cast<char **>(command), environ);
+    if (error) { LOG_ERR("cannot start Python renderer: %s; results: %s\n", strerror(error), summary.c_str()); return false; }
+    int status;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    const bool ok = waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+    if (!ok) { LOG_ERR("evaluation completed, but PNG generation failed; results: %s\n", summary.c_str()); }
+    return ok;
 }
 
 int main(int argc, char ** argv) {
@@ -777,12 +922,19 @@ int main(int argc, char ** argv) {
     if (o.models.empty() || (o.ref_model.empty() && o.ref.empty())) {
         fprintf(stderr, "usage: optiq-quality --ref-model reference.gguf -m quantized.gguf [-m another.gguf ...] -f corpus.txt\n"
                         "  the reference is made for the run and dropped; --ref file keeps it, and the next run on the same text uses it\n"
-                        "  --n-seq 64 --prefix 256 --gen 256   the windows;  --out prefix   every position of every model to prefix.<model>.tsv\n"
+                        "  --n-seq 64 --prefix 256 --gen 256   the windows;  --out prefix   TSV files, prefix.summary.log and prefix.png\n"
+                        "  after evaluation Python renders the PNG (default optiq-quality.png)\n"
                         "  --prompts file   chat prompts, one a line, in place of windows of the corpus (the model's template, the answer is continued)\n"
                         "  --ref-tail 1e-4   the mass of the reference that a position may leave out of what it keeps (bounds the error of TV)\n");
         return 1;
     }
     common_params params;
+    if (!o.out.empty()) {
+        std::error_code error;
+        const auto parent = std::filesystem::path(o.out).parent_path();
+        if (!parent.empty()) { std::filesystem::create_directories(parent, error); }
+        if (error) { LOG_ERR("cannot create output directory: %s\n", error.message().c_str()); return 1; }
+    }
     params.escape = false;
     common_init();
     // the common parser wants a model; the real ones are loaded one after the other below
@@ -799,8 +951,8 @@ int main(int argc, char ** argv) {
     params.n_ubatch = std::max(params.n_ubatch, n_tok);
     params.n_ubatch = params.n_batch = std::max(params.n_batch, params.n_ubatch);
     params.n_parallel = 1;
-    params.embedding = true;                       // the state before the vocabulary comes with the logits
-    params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    params.cb_eval = state_callback;               // the state before the vocabulary is taken from the graph
+    params.cb_eval_user_data = &g_state;
     llama_backend_init();
     llama_numa_init(params.numa);
 
@@ -843,6 +995,11 @@ int main(int argc, char ** argv) {
         if (evaluate(init->context(), init->model(), base_name(path), o, o.models.size() == 1, res)) { return 1; }
         rows.push_back(res);
     }
-    if (rows.size() > 1) { print_tables(rows); }
-    return 0;
+    reference_size size;
+    if (rows.size() > 1) {
+        if (read_reference_size(o.ref, size)) { printf("reference size: %llu bytes, %llu parameters\n", (unsigned long long) size.bytes, (unsigned long long) size.parameters); }
+        print_tables(rows);
+        print_image_tables(rows, size);
+    }
+    return plot_results(rows, o) ? 0 : 1;
 }

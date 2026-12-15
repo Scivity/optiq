@@ -1,7 +1,7 @@
 # optiq-quality
 
-`optiq-quality` measures how far a quantized model is from its reference, position by position, and reports the result as three
-numbers (TV, CVaR, LDD) and a table of the tokens that changed. The reference writes the continuation (by default of 150 built-in chat prompts in
+`optiq-quality` measures how far a quantized model is from its reference, position by position, and reports TV, CVaR and LDD,
+the chance that a whole answer stays on the path of the reference, and the tokens that changed. The reference writes the continuation (by default of 150 built-in chat prompts in
 25 languages, the answers of an instruct model; of your own prompts, or of windows of a text, which is what a base model takes), and every quantized model is
 compared with it at every position of the continuation, not teacher-forced on a dataset as perplexity and KL divergence are. It needs nothing of the architecture
 but llama.cpp: the logits, the state the last layer hands to the vocabulary, and the output matrix.
@@ -12,6 +12,7 @@ but llama.cpp: the logits, the state the last layer hands to the vocabulary, and
 - [The numbers](#the-numbers)
 - [The tokens that changed](#the-tokens-that-changed)
 - [Output](#output)
+- [Comparison image](#comparison-image)
 - [Files](#files)
 - [Requirements](#requirements)
 
@@ -22,7 +23,7 @@ optiq-quality --ref-model model-bf16.gguf -m model-Q4_K_M.gguf -ngl 99
 ```
 
 The reference model (`--ref-model`) is the one the quantization started from; `-m` is what is measured, and may be given several times
-(`-m a.gguf -m b.gguf`). One model prints the full output, several print the two tables. `--gen 256` is the length of the answer; `--out name`
+(`-m a.gguf -m b.gguf`). One model prints the full output, several print the tables. `--gen 256` is the length of the answer; `--out name`
 writes every position of every model to `name.<model>.tsv`. The other options are those of `llama-perplexity` (`-ngl`, `-ts`, `-ot`).
 
 What the reference continues is, without more options, **150 chat prompts built into the tool** (`tools/optiq/quality/prompts.txt`): 25 languages and the usual
@@ -44,8 +45,31 @@ optiq-quality --ref-model model-bf16.gguf --ref ref.qref -m model-Q4_K_M.gguf   
 optiq-quality --ref ref.qref -m model-Q8_0.gguf                                   # uses it: no prompts, no bf16 model
 ```
 
-A run with `--ref` that finds the file (made for the same prompts or text, windows and `--ref-tail`) uses it without loading the reference model, which for a
-large model is most of the time.
+A run with `--ref` that finds the file (made for the same prompts or text, windows and `--ref-tail`) uses it without loading the reference model.
+
+## Comparison image
+
+After the evaluation `optiq-quality` calls `plot-quality.py`, which draws the image from the summary; no options are needed.
+
+```sh
+python3 -m pip install -r requirements/requirements-optiq-quality-plot.txt
+optiq-quality --ref-model model-bf16.gguf --ref ref.qref \
+  -m model-Q4_K_M.gguf -m model-Q8_0.gguf -ngl 99 --out logs/quality
+```
+
+This writes `logs/quality.<model>.tsv` per model, the summary tables to `logs/quality.summary.log` and the image to `logs/quality.png` (without `--out`:
+`optiq-quality.summary.log` and `optiq-quality.png` in the current directory). The summary can be drawn again, or several single-model logs of the same reference put in one image:
+
+```sh
+python3 tools/optiq/quality/plot-quality.py quality.log -o comparison.png
+python3 tools/optiq/quality/plot-quality.py q4.log q8.log -o comparison.png
+```
+
+The image has six charts: preserved continuations, the chance that a whole answer stays on the path of BF16 (from the answer nats below, per a million, a billion, ... answers),
+CVaR 10 % and 1 % TV, geomean LDD and confident flips; and a table of sizes and token changes against BF16 (row 00). A bar is the number written next to it, from 0, on a linear axis.
+A bracket is the change of that number against the stock quant of the same format (`OptiQ-AD-Q4_K_M` against `AD-Q4_K_M`): a ratio where higher is better (preserved continuations,
+the chance to stay on the path), a relative change for the others. The arrow in a title says which way is better. The quants are numbered by descending bpw. The logo, the
+background and the palette are those of `img/logo.png`. Python 3.10 or newer.
 
 ## Why not perplexity and KL divergence
 
@@ -68,8 +92,7 @@ text seldom contains.
 **They average a heavy tail.** On Qwen4-35B-A3B at 5.4 to 5.7 bits per weight (three files, one of them the stock `AD-Q4_K_M`) the mean
 KL divergence against the bf16 logits is 0.051 to 0.053, the median 0.014 to 0.016 and the 99.9th percentile 1.7 to 2.2. The mean belongs to a
 few positions, and the typical position sits in the noise. Perplexity is worse: the stock `AD-Q4_K_M` (5.47 bpw) and two OptiQ files (5.69 and
-5.43 bpw) have 7.4964, 7.4947 and 7.5023 on WikiText-2 against 7.5013 for bf16, each with an error of 0.052, and that error is not paired
-(the tokens are the same in all of them, so the comparison could have been).
+5.43 bpw) have 7.4964, 7.4947 and 7.5023 on WikiText-2 against 7.5013 for bf16, each with an error of 0.052, and that error is not paired.
 
 **KL divergence is unbounded and teacher-forced.** It grows without limit where the quantized model gives a token the reference
 considers plausible a probability near zero, which measures the tail of the vocabulary and not a decision. And the text is fixed:
@@ -84,14 +107,14 @@ is averaged before it is written), the tail is reported as the tail (CVaR), and 
 1. **Reference.** The reference model takes a window of `--prefix` tokens (256 by default) from a corpus, or a chat prompt (`--prompts`), and continues it greedily
    for `--gen` tokens (256). For each of the generated positions it keeps the logits, the state before the vocabulary (below) and the
    distance of that state to the nearest decision boundary (the room, below). `--n-seq` windows are taken, evenly spaced over the corpus.
+   The answer ends at the first end token of the reference (that position is measured, what follows is not), and every prompt weighs one,
+   whatever the length of its answer.
 2. **Quantized model.** It is fed the same tokens (the prefix and the reference's own continuation) and its logits and state at every
    generated position are compared with the reference's.
 
 The two models are compared on the same context, because their logits can only be compared on it: once they have picked different
 tokens, the contexts differ and the logits no longer answer the same question. The reference therefore drives the continuation, and
 what is asked at every position is "given what the reference has written so far, how far is the quantized model from it".
-
-The corpus is any text; a text the search did not see measures what the search did not touch.
 
 ## The numbers
 
@@ -115,7 +138,7 @@ places. Pinsker's inequality, $`\mathrm{TV} \le \sqrt{\mathrm{KL}/2}`$, relates 
 \mathrm{CVaR}_{\alpha} = \frac{1}{k}\sum_{i=N-k+1}^{N} \mathrm{TV}_{(i)}, \qquad k = \lceil \alpha N \rceil,
 ```
 
-with $`\mathrm{TV}_{(i)}`$ the TV values of the $`N`$ positions in increasing order: the mean of the worst $`\alpha`$ of the positions, in percent. The table has two levels, 10 % and 1 %
+with $`\mathrm{TV}_{(i)}`$ the TV values of the $`N`$ positions in increasing order: the mean of the worst $`\alpha`$ of the positions, in percent. Every prompt weighs one (the weight of a position is one over the length of its answer), so $`k`$ is a share of the total weight, and the position on the boundary counts for its part. The table has two levels, 10 % and 1 %
 (the detailed output also has 0.1 %). With $`\alpha = 1`$ it is the mean TV.
 
 **CVaR 1 %** reads as "when the quantized model is bad, it is this bad": 90 % means that in the worst hundredth of the positions it picks another token than the reference with a
@@ -124,6 +147,28 @@ probability of 90 %. It is the rare failures, and for a badly damaged model it s
 **CVaR 10 %** is the worst tenth: a share of the positions large enough to be steady (its error is about a third of that of CVaR 1 %) and not yet saturated where CVaR 1 % is. Next to the mean it
 tells whether the damage is concentrated or everywhere: a mean of 8.8 % with a CVaR 10 % of 33 % is a model that is hurt in part of the positions, a mean of 36 % with 89 % is one that is
 hurt in nearly all.
+
+### TV and CVaR as geometric means
+
+A mean of TV is a mean of a probability, bounded by 1, and it adds the positions up. What accumulates along an answer is not a sum but a
+product: with $`o_t = 1 - \mathrm{TV}_t`$ the overlap of the two distributions at a position, the chance that the quantized model, coupled with
+the reference as tightly as possible, stays on the reference's path through $`L`$ positions is $`\prod_t o_t`$, along the reference's own
+continuation. The mean that belongs to a product is the geometric one, and it is read as perplexity is:
+
+```math
+\mathrm{TV}_\times = \exp\Big(\frac1N\sum_t -\ln o_t\Big), \qquad
+\mathrm{CVaR}_{\alpha,\times} = \exp\big(\mathrm{CVaR}_\alpha(-\ln o_t)\big),
+```
+
+with $`o_t`$ floored at $`10^{-6}`$. 1 is the reference; 1.07 means that the answer keeps $`1.07^{-1}`$ of its overlap per position on
+average, and over $`L`$ positions the chance of staying on the path is $`\mathrm{TV}_\times^{-L}`$: a small difference of the factor is a large
+one of the continuation, which is what **preserved continuations** counts directly (the prompts whose answer has no changed token at a position
+where the reference led by 1 nat or more). The tables have these next to the percentages.
+
+**Answer nats** is that product for a whole answer: the sum of $`-\ln o_t`$ over the positions of an answer, averaged over the answers. $`e^{-x}`$ is the chance
+that the quantized model, coupled with the reference, does not leave its path in the whole answer, so the difference of two files is a ratio of chances
+and not a few percent: 16.96 against 18.94 nats on Qwen4-35B-A3B is an answer that is $`e^{1.98} \approx 7.2`$ times likelier to stay on the path of bf16. Like the perplexity of
+a sequence, it is an exponent of a summed loss, and it is read in the same way, the lower the better, 0 for the reference.
 
 ### LDD
 
@@ -169,23 +214,23 @@ The second table counts what changed and how much the rest moved.
 |---|---|
 | Flipped | the positions where the quantized model's greedy token differs from the reference's, as `n / N` and in percent. |
 | of them margin ≥ 1 | the flips among the positions where the reference was confident: its top token led the second by $`z_a - z_b \ge 1`$ nat. A flip between two near-equal tokens is cheap, one at a large margin is a real error. The denominator is the number of such positions. |
-| Mean \|Δp\| | at the positions where the token was **not** flipped, $`\Delta p = q_a - p_a`$ is what the quantized model gives to the reference's token more (or less) than the reference; the table gives the mean of its absolute value, in percentage points of probability. |
-| CVaR 1 % Δp | the mean of the lowest 1 % of $`\Delta p`$ over the same positions: the worst losses of confidence of a token that was kept (negative; −24 means that in the worst hundredth the reference's token lost 24 points of probability). |
+| Mean \|Δp\| | $`\Delta p = q_a - p_a`$ is what the quantized model gives to the reference's token more (or less) than the reference; the table gives the mean of its absolute value over every position of the answer, in percentage points of probability. |
+| CVaR 1 % Δp | the mean of the worst 1 % of the probability the model took from the reference's token, $`\max(p_a - q_a, 0)`$, over the same positions, as a negative number (−24 means that in the worst hundredth the reference's token lost 24 points of probability). |
 
-The detailed output of one run also has the root mean square of Δp. The signed mean of Δp is not reported: gains and losses cancel,
-and the figure is not monotonic in the damage.
+The detailed output of one run also has the root mean square of Δp.
 
 ## Output
 
-One run prints a header with the quantizer, the three numbers with their errors, and the detail:
+One run prints a header with the quantizer, the main numbers with their errors, and the detail:
 
 ```
-====== optiq-quality: 16 sequences x 256 positions = 4096 positions, prefix 256 tokens ======
+====== optiq-quality: model against 16 sequences, up to 256 positions each (the answer ends at its end token) = 4096 positions, prefix 256 tokens ======
 Quantizer     : OptiQ (version 1), 486 tensors with searched rows [q4_K:60 q5_K:42 q6_K:14 q8_0:370], https://github.com/srose69/optiq
 Mean    TV    :   ... ± ... %
 CVaR 10% TV   :   ... ± ... %
 CVaR 1% TV    :   ... ± ... %
 Geomean LDD   :   ... ± ... x
+TV x, CVaR 10% TV x, CVaR 1% TV x, Answer nats   :   ... ± ...
 ```
 
 followed by the blocks TV (mean, CVaR at 1 % and 0.1 %, maximum, percentiles, median), LDD (the same, and the share of positions below 1 with the
@@ -202,7 +247,7 @@ independent of each other, so the sequences are the unit).
 
 **GiB and bpw.** `llama_model_size` and `8 * llama_model_size / llama_model_n_params`: all tensors, the embeddings included.
 
-With several `-m` the run ends with two tables. This is the first one (Qwen3-0.6B against its bf16 reference, 16 windows of a text, 4096 positions):
+With several `-m` the run ends with three tables (the percentages, the geometric means with the answer nats, the flipped tokens) and the count of preserved continuations of every model. This is the first one (Qwen3-0.6B against its bf16 reference, 16 windows of a text, 4096 positions):
 
 ```
 model             quantizer         GiB     bpw            Mean TV        CVaR 10% TV         CVaR 1% TV          Geomean LDD       Same top %
@@ -216,6 +261,9 @@ The BF16 row is the bf16 model measured against its own reference: the floor of 
 at a time, the comparison by a batch, which differ in the last digits). Everything above the floor is the quantization.
 
 ## Files
+
+New reference files end with an optional 24-byte footer: `QREFSIZE` (8 bytes), tensor bytes (`uint64`) and parameter count (`uint64`).
+Older readers ignore it; older files without it remain readable.
 
 **The reference file** (`--ref`, magic `QLTYREF8`): six `int32` (vocabulary $`V`$, prefix, gen, sequences, state size $`D`$, mode), a `double` (`--ref-tail`) and a `uint64` key
 (the corpus, the windows, the tail and the model). Then, per mode:
@@ -241,5 +289,5 @@ The mode is chosen when the reference is made: at the first prefix the total var
 - The reference is the model the quantization started from: the same tokenizer and vocabulary. The vocabulary size and the size of the state
   are checked.
 - The output matrix is `output.weight`, or `token_embd.weight` when it is tied.
-- 32 to 64 sequences (`--n-seq`) are enough to separate close files; the error shown is over the sequences.
+- The error shown is over the sequences; the built-in set has 150 prompts.
 - With `-f`, the text has to hold `--n-seq` windows of `--prefix` tokens.
