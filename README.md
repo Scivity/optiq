@@ -1,22 +1,27 @@
+<p align="center"><img src="img/logo.png" alt="OptiQ" width="480"></p>
+
 # OptiQ
 
-OptiQ quantizes the rows of a weight matrix so that the **output of the layer** stays close to the bf16 output on real
-activations, and does it directly on the structure of the ggml K-quants (codes, sub-block multipliers, fp16
-super-block scales). It is a GPU search, not a closed-form rounding rule: every candidate move is scored on the exact
-empirical distribution of the output error over a sample set of tokens.
+OptiQ is a quantizer for GGUF models. It searches the parameters of the ggml quantization types (the K-quants and `q4_0` ... `q8_0`: codes, sub-block multipliers,
+fp16 scales) row by row on the GPU, so that the **output of the layer** stays close to the bf16 output on real activations. Every candidate move is scored
+on the exact distribution of the output error over a sample set of tokens, and the worst tokens are protected first, not the average. The result is an ordinary
+GGUF, the size of the stock quantization with the same recipe.
+
+**Searched formats:** `Q2_K` `Q3_K` `Q4_K` `Q5_K` `Q6_K` and `q4_0` `q4_1` `q5_0` `q5_1` `q8_0` ([details](#supported-formats)). The IQ types and everything else in a recipe
+(embeddings, the output head, routers) go through the stock ggml quantizer.
 
 > [!IMPORTANT]
-> **A tensor that heals for long: stop the run, give it more bits in that layer, resume.** The log shows it: the stage sits on one tensor for
-> many minutes and the broken rows hardly move between the passes (`member broken rows 7838 -> 7835`, 1438 s). The type cannot keep some
-> token under the bound of the tail (outlier activations), and the search cannot add precision the format does not have. Raise the type of
-> that tensor in that layer in the recipe (`ffn_down_exps` q6_K to q8_0 **costs 62 MiB** a layer in Qwen4-35B-A3B; if q8_0 does not converge
-> either, keep it in bf16: `type: bf16, method: plain`), move the rows of that layer and the later ones out of the output directory, and resume
-> with `--ol-from N --ol-load-rows <dir> --ol-recipe <edited recipe>`. Export with the same recipe.
+> **A tensor that takes long to heal: stop the run, give it more bits in that layer, resume.**
+> The log shows it: a stage sits on one tensor for many minutes and the broken rows hardly move between the passes (`member broken rows 7838 -> 7835`, 1438 s).
+> The type cannot hold some token under the bound of the tail (outlier activations), and the search cannot add precision the format does not have.
+>
+> 1. Raise the type of that tensor in that layer in the recipe: `ffn_down_exps` q6_K to q8_0 costs 62 MiB a layer in Qwen4-35B-A3B; if q8_0 does not converge either, keep it in bf16 (`type: bf16, method: plain`).
+> 2. Move the rows of that layer and of the later ones out of the output directory.
+> 3. Resume with `--ol-from N --ol-load-rows <dir> --ol-recipe <edited recipe>` and export with the same recipe.
 
 > [!TIP]
-> **Measure the quality with `optiq-quality`** ([docs](docs/optiq-quality.md)). The reference model writes the continuation (by default of 150 built-in chat prompts in
-> 25 languages; with `-f text` of windows of a text, which is what a base model takes), and the quantized model is compared with it at every position of the
-> continuation (TV, CVaR, LDD): no teacher forcing on a dataset. Perplexity and KL divergence, which are teacher-forced on a text, are `llama-perplexity` as it is.
+> **Measure the quality with `optiq-quality`** ([docs](docs/optiq-quality.md)): the reference model writes the answers (150 built-in chat prompts in 25 languages, or windows of a text with `-f`),
+> and every quantized model is compared with it at every position of the answer, with no teacher forcing. For perplexity and KL divergence use `llama-perplexity` as it is.
 
 The tree is a trimmed llama.cpp (upstream commit `8e821c7`, CPU and CUDA backends only) plus the OptiQ tools in
 `tools/optiq`. The engine only needs a weight matrix, the inputs of its matmul and, for MoE, the routing; what is specific
@@ -268,7 +273,7 @@ value: the relative difference is $`10^{-14}`$ in the runs below.
 6. The weights of the next layer (bf16 to float and the plain quantization, which does not depend on activations) are
    prepared by a background thread while the GPU works on this one.
 
-The result of a run is a set of raw row files `<tensor>.q`; this tree does not contain a GGUF writer for them.
+The result of a run is a set of raw row files `<tensor>.q`; `llama-quantize --optiq-dir` assembles them into a GGUF (step 5 below).
 
 ## Architectures
 
@@ -310,12 +315,9 @@ Details that follow from the models:
   scored at its own output.
 - **MTP / NextN blocks stay as they are.** The extra block after the last layer (the draft head for speculative decoding,
   `blk.<n_layer>.nextn.*` and its own attention and MoE) is not part of the main graph; the loader reports it as "unused
-  tensor ... ignoring" and OptiQ does not touch it. It is small next to the model, and the acceptance rate of the drafted
-  tokens depends on its accuracy.
-- **Gemma 4 26B-A4B-it has a defect of its own.** Its bf16 perplexity on wikitext is 22 653 (512 tokens), and swapping a
-  single tensor to q6_K already gives a KL divergence of about 0.4: the reference distribution of the instruction-tuned
-  model on plain text is degenerate. This comes from the model, not from the quantization or from OptiQ; the layers run
-  through every stage, but a comparison against the bf16 model on raw text says nothing for it.
+  tensor ... ignoring" and OptiQ does not touch it (it is small, and the acceptance rate of the drafted tokens depends on its accuracy).
+- **Gemma 4 26B-A4B-it.** Its bf16 perplexity on wikitext is 22 653 (512 tokens) and one tensor in q6_K already gives a KL divergence of about 0.4:
+  the instruction-tuned model is degenerate on plain text, so a comparison against bf16 on raw text does not tell its quantizations apart. All stages run.
 - **Shared KV (Gemma 4).** The last layers of the small models read the KV cache of an earlier layer instead of
   computing their own. The graph of such a layer starts at the layer it reads from, and the stream entering that layer
   is kept from the sweep. Their `attn_k` / `attn_v` are not used by the graph and get the plain quantization.
@@ -567,7 +569,7 @@ optiq-layer -m models/model-bf16.gguf -f pansophia.txt -c 512 -ngl 99 \
 ```
 
 All layers of the model are searched and the result goes to the directory `rows/` (`--ol-from`, `--ol-to` and `--ol-out`
-change that, you do not need them). A model in several files gets every file as `-m` (the first) and as a separate
+change that). A model in several files gets every file as `-m` (the first) and as a separate
 `--ol-model`. `CUDA_VISIBLE_DEVICES=0` keeps it on one card (otherwise all cards are used). You see one line per tensor
 (`blk.3.ffn_up.weight rows ... mean kappa2 ...`) and `layer N done in ... s` per layer. The result is in `rows/`: one
 `<tensor>.q` per searched tensor and `rows/optiq.yaml`, the recipe of what was actually searched. A model can be searched in parts:
@@ -583,13 +585,17 @@ llama-quantize --recipe recipe.yaml --optiq-dir rows models/model-bf16.gguf mode
 It prints `OptiQ rows (q4_K)` on every tensor that took the rows from step 4, the others are quantized by ggml. Every
 option of `llama-quantize` works (`--imatrix`, `--tensor-type`, `--keep-split`, `--override-kv`, ...).
 
-**Step 6. Measure it** against the bf16 model, the stock file next to it. The quality of a quantization is measured with `optiq-quality`
-([docs/optiq-quality.md](docs/optiq-quality.md)): the bf16 model answers 150 built-in chat prompts (25 languages, the usual kinds of tasks) greedily, and every quantized model is compared
-with it at every position of the answer, by the chance that it picks another token (TV), the same chance in its worst 10 % and 1 % of the positions (CVaR) and the move of the state before the
-vocabulary over its room to the nearest decision boundary (LDD). Several models go into one table (`-f text` takes windows of a text instead, `--prompts file` your own prompts):
+**Step 6. Measure it** against the bf16 model, with the stock file next to it. `optiq-quality` ([docs/optiq-quality.md](docs/optiq-quality.md)): the bf16 model answers 150 built-in chat prompts
+(25 languages, the usual kinds of tasks) greedily, and every quantized model is compared with it at every position of the answer:
+
+- **TV**, the chance that it picks another token, and **CVaR**, the same chance in the worst 10 % and 1 % of the positions;
+- **LDD**, the move of the state before the vocabulary over its room to the nearest decision boundary;
+- the chance that a whole answer stays on the path of bf16, the preserved continuations and the flipped tokens.
+
+Several models go into one table and one image (`-f text` takes windows of a text instead, `--prompts file` your own prompts):
 
 ```
-optiq-quality --ref-model models/model-bf16.gguf -m model-optiq-Q4_K_M.gguf -m stock-Q4_K_M.gguf -ngl 99
+optiq-quality --ref-model models/model-bf16.gguf -m model-optiq-Q4_K_M.gguf -m stock-Q4_K_M.gguf -ngl 99 --out quality     # quality.png
 ```
 
 For the mainstream metrics, perplexity and KL divergence, which is what quantizations are usually reported in, use `llama-perplexity` as it is:
@@ -629,15 +635,23 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 
 **Environment**
 
+**Search and stages**
+
 | variable | effect |
 |---|---|
 | `OPTIQ_DEVICES` | use at most this many GPUs |
 | `OPTIQ_WORKERS` | worker threads per device for experts (default 4) |
 | `OPTIQ_SHARDS` | stage 8: at least this many row shards (default: one per device; more are made when the rows do not fit) |
 | `OPTIQ_AHEAD` | stage 8: members gathered on the CPU ahead of the device, per GPU (default 4; each holds the input rows of one expert, up to 1.5 GiB) |
-| `OPTIQ_GROUP_WORKERS` | stage 8: row shards of the MoE group that run at the same time on a device (default 2; 1 is one shard per device and one engine call at a time, as before; every shard gathers and uploads its own copy of a member, so the build of the group takes longer). No speedup was measured with it on 2 x RTX 4080 |
+| `OPTIQ_GROUP_WORKERS` | stage 8: row shards of the MoE group that run at the same time on a device (default 2; 1: one shard per device and one engine call at a time; every shard gathers and uploads its own copy of a member, so the group builds slower) |
 | `OPTIQ_SEQ_SEARCH` | phase 1 line search: set, the probes are evaluated one at a time (the older path, for comparison) instead of in groups over one pass of A |
-| `IMATRIX_CPU` | `llama-imatrix`: set, the sums of every tensor are taken on the host, not on the device |
+| `OPTIQ_PROGRESS` | progress and ETA lines every 5 s (default on; 0: off) |
+| `OPTIQ_SHRINK` | `always` shrinks $`G`$ of every slice, `never` (any other value) never does; default: only when $`T < n`$ |
+
+**Memory and transfers**
+
+| variable | effect |
+|---|---|
 | `OPTIQ_RAM_MB` | RAM budget for dumps and carried streams (default 75% of what is available; 0: everything in file mappings) |
 | `OPTIQ_RAM_RESERVE_MB` | memory that is never handed out (default the larger of 8 GiB and a twelfth of the memory) |
 | `OPTIQ_RAM_CEILING_MB` | ceiling of the resident memory of the process (default 80% of the memory the machine reports) |
@@ -651,18 +665,27 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_POOL_KEEP_MB` | what the device memory pool keeps after a free (default 1024) |
 | `OPTIQ_STREAM` | `1` forces tiled activation transfers, `0` the resident path; unset: automatic |
 | `OPTIQ_NO_PIN` | do not register big activation matrices with the driver (staging copy instead) |
-| `OPTIQ_HUGEPAGES` | 2 MiB pages for the big RAM blocks: faster first touch on an idle machine, but with the memory full of page cache every fault compacts it and the capture slows down badly, so it is off by default |
+| `OPTIQ_HUGEPAGES` | 2 MiB pages for the big RAM blocks (off by default: with the memory full of page cache every fault compacts it and the capture slows down) |
+
+**Other tools**
+
+| variable | effect |
+|---|---|
+| `IMATRIX_CPU` | `llama-imatrix`: set, the sums of every tensor are taken on the host, not on the device |
+| `OPTIQ_SWAP_DIR`, `OPTIQ_SWAP_TYPE` | `llama-perplexity` only: replace tensors by `<dir>/<tensor>.q` rows of this type |
+| `QS_START`, `QS_STOP` | graph layer range (qwen4exp), set by the tools |
+
+**Diagnostics**
+
+| variable | effect |
+|---|---|
 | `OPTIQ_ROWS` | debug: only the first rows of non-expert tensors |
 | `OPTIQ_MAXMOVES` | cap on moves per row in one descent pass |
-| `OPTIQ_PROGRESS` | progress and ETA lines every 5 s (default on; 0: off) |
 | `OPTIQ_VERBOSE` | per-slice and per-pass engine log |
 | `OPTIQ_CHECK` | verify the output group against the engine's $`\kappa_2`$ |
 | `OPTIQ_PROFILE` | host-side phase times (capture, worker phases) |
 | `OPTIQ_PROF` | in-kernel `clock64` split of a move: tier 1, 2, 3, apply |
 | `OPTIQ_PLAIN_KERNEL` | use the plain descent kernel instead of the register kernel |
-| `OPTIQ_SHRINK` | `always` shrinks $`G`$ of every slice, `never` (any other value) never does; default: only when $`T < n`$ |
-| `OPTIQ_SWAP_DIR`, `OPTIQ_SWAP_TYPE` | `llama-perplexity` only: replace tensors by `<dir>/<tensor>.q` rows of this type |
-| `QS_START`, `QS_STOP` | graph layer range (qwen4exp), set by the tools |
 
 Residency of the activations, the batch of output rows and the shard layout follow from the free GPU memory at the time of the
 call; the log says which (`resident` or `double-buffered`, rows of D, input scans per evaluation, `pinned` or `cannot pin`).
@@ -718,7 +741,9 @@ The size of the file equals that of the vanilla quantization with the same recip
 
 **Name and metadata of the export.** The name of the file ends with its format, which is where the Hugging Face parser
 looks for it: whatever output name is given gets `-<FTYPE>` (if it does not end with it already, or with a format label of
-its own such as `Q4_K_XL`) and `.gguf`, so `model-optiq-mixed` becomes `model-optiq-mixed-Q4_K_M.gguf` and
+its own such as `Q4_K_XL`) and `.gguf`, so `model-optiq-mixed` becomes `model-optiq-mixed-Q4_K_M.gguf`.
+With `--optiq-dir`, `OptiQ` is added before the format in the output filename unless already present (case-insensitive, filename only).
+The default output is `ggml-model-OptiQ-<FTYPE>.gguf` beside the input; `model-Q4_K_M.gguf` becomes `model-OptiQ-Q4_K_M.gguf`.
 `model-OptiQ-Q4_K_XL` stays `model-OptiQ-Q4_K_XL.gguf` (`general.file_type` is still that of the ftype given), and with `--keep-split` the shards are
 `model-optiq-mixed-Q4_K_M-00001-of-0000N.gguf`. The file carries the vanilla metadata (`general.file_type`,
 `general.quantization_version`, the imatrix keys with file names only) and, from the rows of OptiQ,
@@ -752,7 +777,7 @@ Every tensor with a file `<OPTIQ_SWAP_DIR>/<tensor>.q` is replaced in place (the
 `OPTIQ_SWAP_TYPE`, default `q4_K`); all other tensors stay bf16, so a partial run (`--ol-from` / `--ol-to`) can be
 evaluated layer range by layer range.
 
-**The usual llama.cpp pipeline** is still here and unchanged:
+**The stock llama.cpp pipeline:**
 
 ```
 python convert_hf_to_gguf.py /path/to/hf-model --outtype bf16 --outfile model-bf16.gguf
@@ -774,7 +799,7 @@ llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --ch
 | `tools/optiq/recipe` | `recipe-yaml.h`: the YAML recipe, read by `llama-quantize` and `optiq-layer`; `gguf-to-recipe.py`: the recipe of an already quantized GGUF |
 | `recipes` | sample recipes (the stock `Q4_K_M` of two LFM models, the exact `UD-Q4_K_XL` of LFM2.5-8B-A1B) |
 | `tools/optiq/arch` | one folder per architecture (`qwen4exp`, `qwen35`, which serves `qwen3` too, `nemotron_h`, `lfm`, `gemma4`, `inkling2`) with its stage table and graph nodes; `registry.cpp` lists them |
-| `tools/optiq/quality` | `optiq-quality`: how far a quantized model is from its reference (TV, CVaR, LDD); `prompts.txt`, the 150 chat prompts built into it |
+| `tools/optiq/quality` | `optiq-quality`: how far a quantized model is from its reference (TV, CVaR, LDD, the chance of a whole answer); `prompts.txt`, the 150 chat prompts built into it; `plot-quality.py`, the comparison image |
 | `docs` | [optiq-quality.md](docs/optiq-quality.md) |
 | `tools/optiq/layer-sweep`, `layer-sens`, `err-dump`, `act-stats` | analysis: per-layer type selection with a carried stream, KLD sensitivity of a layer to output noise, element-wise error dumps, activation statistics |
 
@@ -810,13 +835,11 @@ These relax checks for the analysis tools and are not meant for upstream.
 - Layouts of all five K-types against ggml (`optiq-fmt-test`): byte-exact unpack and repack, rebuilt weights equal to ggml's dequantization.
 - Output group against the engine (`OPTIQ_CHECK=1`): relative difference of $`\kappa_2`$ about $`10^{-14}`$.
 - Batched decode (`--ol-par 4`) against one sequence per decode: $`\kappa_2`$ of layer 1 equal to about $`10^{-3}`$.
-- Stage results unchanged to the digits quoted above after every speed change.
 - Every architecture runs through the layer driver end to end on a real model, all stages in graph order, and the rows
   load back into `llama-perplexity` through `OPTIQ_SWAP_DIR`: Qwen3 0.6B (layer 0), Qwen3.8 (layer 0), Qwen3.5-4B and 9B (layers 0-3),
   Qwen3.5-35B-A3B (0-3), Nemotron 3 Nano 4B with padded rows (0-5), Nemotron 3.5 Lightning 30B-A3B (0-4), Gemma 4 E2B with
   shared KV (13-17), Gemma 4 26B-A4B (0-2) and Inkling 2 Mini, a looped model (5-8). The LFM models were run whole,
   all layers, with the export.
-
-- `optiq-quality`: bf16 against its own reference is the floor of the measurement (TV 0.009 %, LDD 0.009 x, no flipped token); no token changed at any of the 8448 positions with LDD below 1 (Qwen3-0.6B, bf16 and Q8_0 to IQ2_M); the reference made of the states and the output matrix gives the same TV as all the logits it replaces (5.2131 % for Q4_K_M both ways).
+- `optiq-quality`: bf16 against its own reference is the floor of the measurement (TV 0.009 %, LDD 0.009 x, no flipped token); no token changed at any of the 8448 positions with LDD below 1 (Qwen3-0.6B, bf16 and Q8_0 to IQ2_M); the reference made of the states and the output matrix gives the same TV as the logits it replaces (5.2131 % for Q4_K_M both ways); the answer of the reference ends at its end token, and every prompt weighs one.
 
 Upstream llama.cpp is MIT licensed (`LICENSE`); the OptiQ code follows it.
