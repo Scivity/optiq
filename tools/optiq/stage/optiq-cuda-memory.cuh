@@ -136,7 +136,31 @@ public:
         if (e != cudaSuccess) {
             cudaGetLastError();
             refused().insert(p);
-            fprintf(stderr, "optiq-engine: cannot pin %zu MiB of activations (%s); staging through pinned slots\n", bytes >> 20, cudaGetErrorString(e));
+            // invalid argument is a range that is not page aligned, a file mapping, or one that cuts through a registered range
+            const char * lo = static_cast<const char *>(p), * hi = lo + bytes;
+            size_t overlaps = 0; const void * first = nullptr; size_t first_bytes = 0;
+            for (const auto & kv : table()) {
+                const char * q = static_cast<const char *>(kv.first);
+                if (q < hi && q + kv.second.bytes > lo) { if (!overlaps++) { first = kv.first; first_bytes = kv.second.bytes; } }
+            }
+            // and what the process has mapped there: a hole, a file or a mapping that is not read-write private fails the call
+            size_t maps = 0, mapped = 0, files = 0, odd = 0;
+            if (FILE * f = fopen("/proc/self/maps", "r")) {
+                char line[512];
+                while (fgets(line, sizeof line, f)) {
+                    unsigned long s = 0, en = 0, off = 0, ino = 0; char perm[8] = {0}; char dev[16] = {0};
+                    if (sscanf(line, "%lx-%lx %7s %lx %15s %lu", &s, &en, perm, &off, dev, &ino) < 6) continue;
+                    const unsigned long a = std::max<unsigned long>(s, (unsigned long) lo), b = std::min<unsigned long>(en, (unsigned long) hi);
+                    if (a >= b) continue;
+                    ++maps; mapped += b - a; files += ino != 0; odd += strncmp(perm, "rw-p", 4) != 0;
+                }
+                fclose(f);
+            }
+            fprintf(stderr, "optiq-engine: cannot pin %zu MiB of activations (%s); staging through pinned slots "
+                            "[at %p, page offset %zu, %zu registered ranges overlap, first %p of %zu MiB; mapped %zu of %zu MiB in %zu mappings, "
+                            "%zu file-backed, %zu not rw-p]\n",
+                    bytes >> 20, cudaGetErrorString(e), p, (size_t) (reinterpret_cast<uintptr_t>(p) & 4095), overlaps, first, first_bytes >> 20,
+                    mapped >> 20, bytes >> 20, maps, files, odd);
             return false;
         }
         fprintf(stderr, "optiq-engine: pinned %zu MiB of activations in %.1f s; transfers read them in place\n", bytes >> 20,
