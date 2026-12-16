@@ -427,17 +427,27 @@ Details that follow from the models:
 
 ## Performance
 
-Hardware: one server with 2 GPUs of sm_89 with 48 GB each, CUDA 12.4. Model: Qwen4-35B-A3B bf16. Sample set: 61 440 tokens
-(120 sequences of 512), q4_K, layers 0 and 1.
+Hardware: one server with 2 GPUs of sm_89 with 48 GB each, CUDA 12.4. Model: Qwen4-35B-A3B bf16. Sample set: about 1.0 M tokens
+(1011 sequences of 1024: the vocabulary once and 768 chunks of the text, `--ol-par 8`), q4_K. Times are of a whole run
+(`optiq-layer`, layers one after the other); the stages are those of layer 4, an ordinary layer.
 
 | what | time |
 |---|---|
-| stage 8, down experts + shared expert, 2 sweeps, one GPU | 7.4 s ($`\kappa_2`$ 9.63e-7 / 7.40e-7 after the sweeps) |
-| stage 7, gate and up of all experts, standalone | 12.7 s ($`\kappa_2`$ 6.8174e-5 / 6.4097e-5) |
-| stage 7 inside `optiq-layer` (weights and plain starts prefetched) | 5.3 s |
-| capture, 8 stages of one layer | about 10 s |
-| layer 0, all 8 stages, 2 GPUs | 32.1 s |
-| layer 1 (includes the PLE layer), 2 GPUs | 48.6 s |
+| layer 4, stage 1 (attention), capture + search | 15.1 + 17.2 s |
+| stage 2 | 5.3 + 0.8 s |
+| stage 3 | 6.3 + 11.8 s |
+| stage 4 | 7.6 + 7.6 s |
+| stage 5 | 8.7 + 17.2 s |
+| stage 6 | 6.6 + 0.8 s |
+| stage 7, gate and up of all experts | 24.0 + 26.7 s ($`\kappa_2`$ 3.0042e-4 / 2.8737e-4) |
+| stage 8, down experts + shared expert, 2 sweeps, 2 GPUs | 13.1 + 39.3 s ($`\kappa_2`$ 6.7478e-7 / 6.2036e-7 after the sweeps) |
+| capture, 8 stages of one layer | about 87 s |
+| layer 4, all 8 stages and the carried stream, 2 GPUs | 237.9 s |
+| layer 0 | 218.2 s |
+| layer 1 (the PLE layer: the only one with `ple_key` and `ple_value`, its 20 GB table is read through the page cache) | 845.9 s |
+| layers 22, 32, 33, 35 (heavy: a tensor that takes long to heal, see the first note at the top) | 780-1136 s |
+
+The other layers take 166-370 s, layer 6 403 s.
 
 What the speed rests on:
 
