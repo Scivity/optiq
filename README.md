@@ -297,7 +297,7 @@ after the loop); with the variables unset nothing changes.
 
 | architecture (`general.architecture`) | models | stages (graph order) |
 |---|---|---|
-| `qwen4exp` | Qwen3.8 / Qwen4 | `hc_attn_down_inject`; `hc_attn_up`; `attn_qkv_gate`, `ssm_beta_alpha`; `ssm_out`; `hc_ffn_down_inject`; `hc_ffn_up`; gate and up of the experts and the shared expert; **group** (`ffn_down_exps`, `ffn_down_shexp`) |
+| `qwen4exp` | Qwen3.8 / Qwen4 | `hc_attn_down_inject`; `hc_attn_up`; `attn_qkv_gate`, `attn_q`, `attn_k`, `attn_v`, `ssm_beta_alpha`; `ssm_out`, `attn_output`; `hc_ffn_down_inject`; `hc_ffn_up`; gate and up of the experts and the shared expert; **group** (`ffn_down_exps`, `ffn_down_shexp`) |
 | `qwen3`, `qwen35`, `qwen35moe` | Qwen3 (dense), Qwen3.5, Qwen3.6 | qkv / z / beta / alpha (gated delta net) or q / k / v (attention); `ssm_out`, `attn_output`; gate and up (dense, experts, shared expert); `ffn_down`; **group** |
 | `nemotron_h`, `nemotron_h_moe` | Nemotron 3 Nano, Nemotron 3.5 | `ssm_in`, attention q / k / v, `ffn_up`, `ffn_latent_down`, `ffn_up_shexp`; `ssm_out`, `attn_output`, `ffn_down`, `ffn_up_exps`; **group** (`ffn_down_exps`, `ffn_down_shexp`); `ffn_latent_up` |
 | `inkling2`, `inkling2_loop` | Inkling 2 (Mini is a looped model) | q, k, v, relative-position, sink and gate projections, K / V convolution projections; `attn_output`; `ffn_gate_up_exps`; **group** (`ffn_down_exps`) |

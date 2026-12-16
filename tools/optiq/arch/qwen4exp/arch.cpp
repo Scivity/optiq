@@ -11,8 +11,8 @@ static const optiq_arch optiq_arch_qwen4exp = {
     {
         { { "hc_attn_down_inject" } },
         { { "hc_attn_up" } },
-        { { "attn_qkv_gate", "ssm_beta_alpha" } },
-        { { "ssm_out" } },
+        { { "attn_qkv_gate", "attn_q", "attn_k", "attn_v", "ssm_beta_alpha" } },
+        { { "ssm_out", "attn_output" } },
         { { "hc_ffn_down_inject" } },
         { { "hc_ffn_up" } },
         { { "ffn_gate_exps", "ffn_up_exps", "ffn_gate_shexp", "ffn_up_shexp" } },
