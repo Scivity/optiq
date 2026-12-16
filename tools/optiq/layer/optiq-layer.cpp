@@ -350,6 +350,7 @@ static int main_impl(int argc, char ** argv) {
     // is left to the vanilla quantizer (llama-quantize --optiq-dir), the others are searched by OptiQ with that type
     std::map<std::string, int> recipe_types;
     std::set<std::string> recipe_skip;
+    std::map<std::string, int> rows_types;                  // method: rows, the rows come from --ol-load-rows as they are
     if (!recipe_path.empty()) {
         recipe rc;
         std::string err;
@@ -379,9 +380,18 @@ static int main_impl(int argc, char ** argv) {
                 return 1;
             }
             const std::string method = e.method.empty() ? (is_k(t) ? "optiq" : "plain") : e.method;
-            if (method != "optiq" && method != "plain" && method != "keep") {
-                fprintf(stderr, "recipe: unknown method '%s' for %s (optiq, plain or keep)\n", method.c_str(), e.name.c_str());
+            if (method != "optiq" && method != "plain" && method != "keep" && method != "rows") {
+                fprintf(stderr, "recipe: unknown method '%s' for %s (optiq, plain, keep or rows)\n", method.c_str(), e.name.c_str());
                 return 1;
+            }
+            if (method == "rows") {
+                if (!is_k(t) || load_rows.empty()) {
+                    fprintf(stderr, "recipe: %s is method rows: it needs a type the search does (K types and q4_0 ... q8_0) and --ol-load-rows\n", e.name.c_str());
+                    return 1;
+                }
+                rows_types[e.name] = t;
+                recipe_skip.insert(e.name);
+                continue;
             }
             if (method == "optiq" && !is_k(t)) {
                 // the search needs the codes and the multipliers of the format (K types and q4_0 ... q8_0); an IQ type is an index into a codebook
@@ -503,7 +513,7 @@ static int main_impl(int argc, char ** argv) {
     optiq_set_present(&have);
     std::filesystem::create_directories(out);
     if (!load_rows.empty()) {
-        if (from <= 0) throw std::runtime_error("--ol-load-rows requires --ol-from > 0");
+        if (from <= 0 && rows_types.empty()) throw std::runtime_error("--ol-load-rows requires --ol-from > 0 or tensors of method rows in the recipe");
         std::set<std::string> loaded;
         for (int L = 0; L < from; ++L) for (const auto & stage : A->stages) for (const auto & base : stage.weights) {
             const std::string name = "blk." + std::to_string(L) + "." + base + ".weight";
@@ -526,7 +536,31 @@ static int main_impl(int argc, char ** argv) {
                 std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing);
             done_tensors.push_back({name, ggml_type_name(type), "optiq"});
         }
-        LOG_INF("loaded %zu saved tensors from layers 0..%d; carried state will be recomputed with those weights\n", loaded.size(), from - 1);
+        if (from > 0) LOG_INF("loaded %zu saved tensors from layers 0..%d; carried state will be recomputed with those weights\n", loaded.size(), from - 1);
+        // method: rows, on any layer: the saved rows are the weights of the tensor, the search skips it
+        size_t pasted = 0;
+        for (const auto & kv : rows_types) {
+            const auto it = tmap.find(kv.first);
+            if (it == tmap.end()) continue;
+            auto * tensor = it->second;
+            const ggml_type type = (ggml_type) kv.second;
+            const int64_t width = (tensor->ne[0] + ggml_blck_size(type) - 1) / ggml_blck_size(type) * ggml_blck_size(type);
+            const size_t bytes = ggml_row_size(type, width) * size_t(ggml_nelements(tensor) / tensor->ne[0]);
+            const auto source = std::filesystem::path(load_rows) / (kv.first + ".q");
+            if (!std::filesystem::exists(source) || std::filesystem::file_size(source) != bytes || bytes > ggml_nbytes(tensor))
+                throw std::runtime_error("invalid saved rows: " + source.string());
+            std::vector<uint8_t> rows(bytes);
+            std::ifstream f(source, std::ios::binary);
+            if (!f.read(reinterpret_cast<char *>(rows.data()), std::streamsize(bytes)))
+                throw std::runtime_error("cannot read saved rows: " + source.string());
+            set_quant(tensor, type, rows);
+            const auto destination = std::filesystem::path(out) / source.filename();
+            if (!std::filesystem::exists(destination) || !std::filesystem::equivalent(source, destination))
+                std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing);
+            done_tensors.push_back({kv.first, ggml_type_name(type), "optiq"});
+            ++pasted;
+        }
+        if (pasted) LOG_INF("method rows: %zu tensors taken from %s as they are\n", pasted, load_rows.c_str());
     }
     LOG_INF("CPU pipeline: %zu copy workers, 2 pinned capture slots, up to 2 prefetched inputs\n", optiq_copies().threads());
     auto save_recipe = [&](int last) {
@@ -751,7 +785,10 @@ static int main_impl(int argc, char ** argv) {
     double cur_elapsed = 0, cur_normal = 0;               // the layer being run: what its done stages took, and what they take in a normal layer
     bool cur_normal_known = true;
     auto stage_exists = [&](int L, size_t si) {
-        for (const auto & w : A->stages[si].weights) if (tmap.count("blk." + std::to_string(L) + "." + w + ".weight")) return true;
+        for (const auto & w : A->stages[si].weights) {
+            const std::string name = "blk." + std::to_string(L) + "." + w + ".weight";
+            if (tmap.count(name) && !rows_types.count(name)) return true;       // (a stage of method rows only is not run)
+        }
         return false;
     };
     for (int L = from; L <= to; ++L) for (size_t si = 0; si < A->stages.size(); ++si) stages_total += stage_exists(L, si);
@@ -812,6 +849,9 @@ static int main_impl(int argc, char ** argv) {
                 if (tmap.count(C.prefix + w + ".weight")) {
                     present.push_back(w);
                 }
+            }
+            if (!stage_exists(L, si)) {
+                continue;
             }
             if (present.empty()) {
                 continue;
