@@ -449,6 +449,11 @@ Hardware: one server with 2 GPUs of sm_89 with 48 GB each, CUDA 12.4. Model: Qwe
 
 The other layers take 166-370 s, layer 6 403 s.
 
+> [!NOTE]
+> The numbers are approximate and may differ on other models and other hardware; I hope they will be faster, since I keep
+> optimising, and I do not always update this table. They are here as examples, so that it does not look like pretty mathematics
+> that barely works for a week.
+
 What the speed rests on:
 
 1. The error of the output group stays on the device for the whole stage; members are swapped in and out there, and row
@@ -488,10 +493,6 @@ that have a violating token in its slice (stage 8; `OPTIQ_J_ALLROWS=1` turns it 
 | 7 (gate, up of the experts) | 23.2 s | 51.0 s | 50.5 s |
 | 8 (down of the experts, shared expert, MoE output group) | 69.9 s | 509.6 s | 122.8 s |
 | the whole layer | 143.0 s | 609.8 s | 224.5 s |
-
-> [!IMPORTANT]
-> The numbers are approximate and may differ (hopefully for the better), because I keep trying to optimise the work and do not
-> always remember to update this page, so it is better to read them as an upper bound.
 
 ## Supported formats
 
