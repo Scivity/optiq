@@ -427,7 +427,7 @@ Details that follow from the models:
 
 ## Performance
 
-Hardware: one server with 2 x RTX 4080 (sm_89), CUDA 12.4. Model: Qwen4-35B-A3B bf16. Sample set: 61 440 tokens
+Hardware: one server with 2 GPUs of sm_89 with 48 GB each, CUDA 12.4. Model: Qwen4-35B-A3B bf16. Sample set: 61 440 tokens
 (120 sequences of 512), q4_K, layers 0 and 1.
 
 | what | time |
@@ -461,8 +461,27 @@ Quantization types on the same dump (stage 4, `ssm_out`, 2048 rows): mean $`\kap
 | $`\kappa_2`$ | 1.64e-3 | 4.38e-4 | 1.14e-4 | 2.84e-5 | 7.27e-6 |
 | broken rows at the start, at the end | 1214, 153 | 151, 3 | 0, 0 | 0, 0 | 0, 0 |
 
+These numbers were not updated after the later changes to the search; the current ones should be lower.
+
 q2_K and q3_K are heavier: more broken rows and longer descents (stage 7 of layer 0 took about 40 s for q2_K against
 about 11 s for q4_K in the same driver).
+
+Time of one layer of Qwen4-35B-A3B (layer 3, 500 chunks of 512, 2 GPUs of sm_89 with 48 GB each), capture plus search, by stage. Gate and up
+at q2_K and down at q3_K against q3_K and q4_K: the lower the type, the more broken rows and the longer the descent. The
+third column is the same recipe as the second with the rule that a member of an output group searches only the broken rows
+that have a violating token in its slice (stage 8; `OPTIQ_J_ALLROWS=1` turns it off).
+
+| stage (weights) | q3_K / q4_K | q2_K / q3_K | q2_K / q3_K, slice rule |
+|---|---|---|---|
+| 1 (attention) | 17.3 s | 17.5 s | 19.2 s |
+| 5 | 12.8 s | 12.6 s | 12.8 s |
+| 7 (gate, up of the experts) | 23.2 s | 51.0 s | 50.5 s |
+| 8 (down of the experts, shared expert, MoE output group) | 69.9 s | 509.6 s | 122.8 s |
+| the whole layer | 143.0 s | 609.8 s | 224.5 s |
+
+> [!IMPORTANT]
+> The numbers are approximate and may differ (hopefully for the better), because I keep trying to optimise the work and do not
+> always remember to update this page, so it is better to read them as an upper bound.
 
 ## Supported formats
 
