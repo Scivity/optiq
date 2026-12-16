@@ -258,8 +258,9 @@ def render(models, output):
     colors = [palette(x) for x in np.linspace(0, 1, max(2, len(models)))][:len(models)]
     text_colors = ["#ce8bff" if color[2] > color[0] and color[2] > color[1] else color for color in colors]
     white, muted, border = "#eef0f6", "#9da5b6", "#515967"
-    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10, "text.color": white,
+    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 12, "text.color": white,
                          "axes.labelcolor": muted, "xtick.color": muted, "ytick.color": white})
+    fig_w = 12.0          # inches; the image is shown scaled down, so the narrower it is drawn the larger its letters are
     n = len(models)
     quant_names = [quant_label(model) for model in models]
     counterpart = stock_counterparts(models)
@@ -267,23 +268,23 @@ def render(models, output):
     inset, gutter = 0.22, 0.20
     header_top, header_content_h = 0.38, 0.64
     header_h = 2 * inset + header_content_h
-    legend_row_h, table_row_h = 0.39, 0.40
+    legend_row_h, table_row_h = 0.46, 0.48
     legend_h = 2 * inset + n * legend_row_h
     legend_top = header_top + header_h + gutter
-    plot_h = max(0.85, 0.39 * n)
-    chart_heading_h, tick_h = 0.60, 0.24
+    plot_h = max(1.05, 0.46 * n)
+    chart_heading_h, tick_h = 0.78, 0.30
     chart_h = 2 * inset + chart_heading_h + plot_h + tick_h
     top = legend_top + legend_h + gutter
-    table_top = top + 2 * (chart_h + gutter)
+    table_top = top + 3 * (chart_h + gutter)
     table_h = 2 * inset + 0.60 + (n + 1) * table_row_h
     footer_top = table_top + table_h + gutter
     height = footer_top + 0.60
     left, right = 0.034, 0.966
     width = right - left
-    gap, padding = gutter / 16, inset / 16
-    column_width = (width - 2 * gap) / 3
+    gap, padding = gutter / fig_w, inset / fig_w
+    column_width = (width - gap) / 2
     content_left, content_right = left + padding, right - padding
-    fig = plt.figure(figsize=(16, height), facecolor=background)
+    fig = plt.figure(figsize=(fig_w, height), facecolor=background)
 
     def text(x, y, value, **kwargs):
         return fig.text(x, 1 - y / height, value, **kwargs)
@@ -323,7 +324,7 @@ def render(models, output):
         return PlotPath(vertices, codes)
 
     def block(x, y, width, block_height, radius=0.26, linewidth=0.9):
-        path = bezier_rectangle(16 * x, height - y - block_height, 16 * width, block_height, radius)
+        path = bezier_rectangle(fig_w * x, height - y - block_height, fig_w * width, block_height, radius)
         fig.add_artist(PathPatch(path, transform=fig.dpi_scale_trans,
                                 facecolor="none", edgecolor=border, linewidth=linewidth, zorder=-0.5))
 
@@ -341,12 +342,12 @@ def render(models, output):
     ax_logo.imshow(logo)
     ax_logo.axis("off")
     model_heading = text(0.19, header_top + inset + header_content_h / 2, model_title(models),
-                 fontsize=23, weight="bold", va="center")
+                 fontsize=28, weight="bold", va="center")
     for i, model in enumerate(models):
         y = legend_top + inset + (i + 0.5) * legend_row_h
-        text(content_left, y, "●", color=colors[i], fontsize=12, va="center")
-        text(0.063, y, f"{i + 1:02d}  {model.name}", fontsize=10, va="center")
-        text(content_right, y, quant_names[i], fontsize=10, color=text_colors[i], ha="right", va="center")
+        text(content_left, y, "●", color=colors[i], fontsize=14, va="center")
+        text(content_left + 0.034, y, f"{i + 1:02d}  {model.name}", fontsize=13, va="center")
+        text(content_right, y, quant_names[i], fontsize=13, color=text_colors[i], ha="right", va="center")
 
     panels = [
         ("preserved", "Preserved continuations", "% of the answers · no flip at BF16 margin ≥ 1 · ↑ better"),
@@ -357,12 +358,12 @@ def render(models, output):
         ("hard", "Confident flips", "% · flipped at BF16 margin ≥ 1 · ↓ better"),
     ]
     for index, (key, title, unit) in enumerate(panels):
-        row, col = divmod(index, 3)
+        row, col = divmod(index, 2)
         column_left = left + col * (column_width + gap)
         x = column_left + padding
         panel_top = top + row * (chart_h + gutter)
         block(column_left, panel_top, column_width, chart_h)
-        text(x, panel_top + inset + 0.10, title, fontsize=12, weight="bold", va="center")
+        text(x, panel_top + inset + 0.13, title, fontsize=16, weight="bold", va="center")
         per, per_name = 1.0, ""
         if key == "onpath" and all(key in m.values for m in models):
             # the chance of a whole answer is tiny: it is counted per a million, a billion, ... answers, the first that makes the best one 1 or more
@@ -370,7 +371,7 @@ def render(models, output):
             per, per_name = next(((f, n_) for f, n_ in ((1e3, "thousand"), (1e6, "million"), (1e9, "billion"), (1e12, "trillion"), (1e15, "quadrillion"))
                                   if best * f >= 1), (1e18, "quintillion"))
             unit = unit.format(unit=per_name)
-        text(x, panel_top + inset + 0.37, unit, fontsize=9, color=muted, va="center")
+        text(x, panel_top + inset + 0.50, unit, fontsize=11.5, color=muted, va="center")
         ax = fig.add_axes([x + 0.016, 1 - (panel_top + inset + chart_heading_h + plot_h) / height,
                            column_width - 2 * padding - 0.03,
                            plot_h / height], facecolor=background)
@@ -403,9 +404,9 @@ def render(models, output):
         scale_end = end if end > 0 else 1.0
         # Reserve the measured label width so every value fits after its bar.
         renderer = fig.canvas.get_renderer()
-        font = FontProperties(family="DejaVu Sans", size=9, weight="medium")
+        font = FontProperties(family="DejaVu Sans", size=12, weight="medium")
         label_width = max(renderer.get_text_width_height_descent(label, font, False)[0] for label in labels)
-        axis_width = 16 * ax.get_position().width * fig.dpi
+        axis_width = fig_w * ax.get_position().width * fig.dpi
         reserved = min(0.75, (label_width + 16 * fig.dpi / 72) / axis_width)
         limit = scale_end / (1 - reserved)
         ax.set_xlim(0, limit)
@@ -413,29 +414,29 @@ def render(models, output):
         ax.set_xticks(ticks, [f"{tick:g}" for tick in ticks])
         # Clip only the bar faces, preserving their exact endpoints.
         bounds = ax.get_position()
-        rx = 0.085 * limit / (16 * bounds.width)
+        rx = 0.085 * limit / (fig_w * bounds.width)
         ry = 0.085 * abs(ax.get_ylim()[1] - ax.get_ylim()[0]) / (height * bounds.height)
         for bar in bars:
             path = bezier_rectangle(bar.get_x(), bar.get_y(), bar.get_width(), bar.get_height(), rx, ry)
             bar.set_clip_path(path, ax.transData)
         ax.set_axisbelow(True)
         ax.grid(axis="x", color=border, alpha=0.3, linewidth=0.6)
-        ax.tick_params(length=0, labelsize=8, pad=5)
+        ax.tick_params(length=0, labelsize=11, pad=6)
         for spine in ax.spines.values():
             spine.set_visible(False)
         for i, (value, label) in enumerate(zip(drawn, labels)):
             ax.annotate(label, (value, i), xytext=(6, 0), textcoords="offset points", color=white,
-                    fontsize=9, va="center", weight="medium",
+                    fontsize=12, va="center", weight="medium",
                     bbox={"boxstyle": metric_box, "facecolor": background, "alpha": 0.83, "edgecolor": "none"})
 
     block(left, table_top, width, table_h)
-    text(content_left, table_top + inset + 0.10, "SIZE & TOKEN CHANGES vs BF16", fontsize=10,
+    text(content_left, table_top + inset + 0.10, "SIZE & TOKEN CHANGES vs BF16", fontsize=13,
          weight="bold", color=muted, va="center")
-    columns = [(content_left, "QUANT"), (0.27, "GiB"), (0.34, "bpw"), (0.41, "FLIPPED / ALL"),
-               (0.58, "FLIPPED / MARGIN ≥ 1"), (0.76, "PRESERVED"), (content_right, "WORST 1% LOST p · pp")]
+    columns = [(content_left, "QUANT"), (0.28, "GiB"), (0.345, "bpw"), (0.41, "FLIPPED / ALL"),
+               (0.55, "FLIPPED / MARGIN ≥ 1"), (0.72, "PRESERVED"), (content_right, "WORST 1% LOST p")]
     table_rows = [[]]
     for x, label in columns:
-        table_rows[0].append(text(x, table_top + inset + 0.42, label, fontsize=8, color=muted,
+        table_rows[0].append(text(x, table_top + inset + 0.42, label, fontsize=10, color=muted,
                                  va="center", ha="right" if x == content_right else "left"))
     hard_counts = {model.hard_n for model in models if model.hard_n is not None}
     reference_sizes = {(model.reference_bytes, model.reference_parameters) for model in models
@@ -455,7 +456,7 @@ def render(models, output):
     def flips_label(count, total):
         if count is None or not total:
             return "—"
-        return f"{100 * count / total:.2f}% · {count:,} / {total:,}"
+        return f"{100 * count / total:.2f}% · {count:,}"
 
     for table_index, model in enumerate([reference, *models]):
         i = table_index - 1
@@ -472,10 +473,10 @@ def render(models, output):
                   "—" if model.dp_worst is None else f"{abs(model.dp_worst):.2f}"]
         row_text = []
         for (x, _), value in zip(columns, fields):
-            row_text.append(text(x, y, value, fontsize=10, color=color if x == content_left else white,
+            row_text.append(text(x, y, value, fontsize=12, color=color if x == content_left else white,
                                  ha="right" if x == content_right else "left", va="center"))
         table_rows.append(row_text)
-    text(content_right, footer_top + 0.18, "optiq-quality", fontsize=9, color=muted, ha="right")
+    text(content_right, footer_top + 0.18, "optiq-quality", fontsize=11, color=muted, ha="right")
     # Size separators to the rendered text rather than the surrounding card.
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
