@@ -1,5 +1,5 @@
 #!/bin/bash
-# build the OptiQ tools: quantize, imatrix, perplexity / KL divergence, gguf-split and the analysis tools
+# build the OptiQ tools: quantize, imatrix, perplexity / KL divergence, gguf-split and the analysis tools, llama-server and llama-mtmd-cli
 #   ./build.sh            CUDA for the native GPU arch plus the CPU backend
 #   CUDA=0 ./build.sh     CPU only
 #   ARCH=89 ./build.sh    CUDA for a given compute capability
@@ -13,9 +13,9 @@ if [ -z "$ARCH" ] && command -v nvidia-smi > /dev/null; then
 fi
 if [ "$CUDA" = 1 ]; then
     command -v nvcc > /dev/null || export PATH=/usr/local/cuda/bin:$PATH
-    cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_OPENSSL=OFF -DGGML_CUDA=ON ${ARCH:+-DCMAKE_CUDA_ARCHITECTURES="$ARCH"}
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_SERVER=ON -DGGML_CUDA=ON ${ARCH:+-DCMAKE_CUDA_ARCHITECTURES="$ARCH"}
 else
-    cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_OPENSSL=OFF
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_SERVER=ON
 fi
 cmake --build build -j "$(nproc)"
 ls build/bin

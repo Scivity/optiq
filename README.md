@@ -530,9 +530,11 @@ CUDA=0 ./build.sh       # CPU only (the engine and optiq-layer need CUDA)
 ```
 
 Needs cmake, a C++17 compiler and the CUDA toolkit (and Python with the `gguf-py` of this tree for the recipe helper).
-Binaries land in `build/bin`: `llama-quantize`, `llama-imatrix`, `llama-perplexity`, `llama-gguf-split`, `optiq-layer`,
-`optiq-stage`, `optiq-quality`, `optiq-fmt-test`. To rebuild only what OptiQ needs:
-`cmake --build build -j --target llama-quantize optiq-layer optiq-stage optiq-quality llama-perplexity`. Models are passed as files
+Binaries land in `build/bin`: `llama-quantize`, `llama-imatrix`, `llama-perplexity`, `llama-gguf-split`, `llama-server`,
+`llama-mtmd-cli`, `optiq-layer`, `optiq-stage`, `optiq-quality`, `optiq-fmt-test`. To rebuild only what OptiQ needs:
+`cmake --build build -j --target llama-quantize optiq-layer optiq-stage optiq-quality llama-perplexity`; add `llama-server` and
+`llama-mtmd-cli` to run the quantized files (the server is built by `build.sh`, `-DLLAMA_BUILD_SERVER=ON`; its chat UI is
+downloaded at the build, and without it the server has the API only). Models are passed as files
 (`-hf` downloads are disabled).
 
 ### Step by step
