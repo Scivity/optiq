@@ -680,6 +680,7 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | variable | effect |
 |---|---|
 | `OPTIQ_ROWS` | debug: only the first rows of non-expert tensors |
+| `OPTIQ_J_ALLROWS` | stage 8: set, phase 1 searches every broken row of a member (the earlier path) instead of the rows with a violating token in the slice of the member |
 | `OPTIQ_MAXMOVES` | cap on moves per row in one descent pass |
 | `OPTIQ_VERBOSE` | per-slice and per-pass engine log |
 | `OPTIQ_CHECK` | verify the output group against the engine's $`\kappa_2`$ |
@@ -732,7 +733,7 @@ tensors:                      # first match is by exact name
   - {name: output_norm.weight, type: f32, method: keep}
 ```
 
-`method` is `optiq` (the OptiQ search), `plain` (ggml) or `keep`; without it a K type or q4_0 ... q8_0 is `optiq`, any other
+`method` is `optiq` (the OptiQ search), `plain` (ggml), `keep`, or `rows` (`optiq-layer` only: the rows of the tensor are taken as they are from `--ol-load-rows`, `<tensor>.q`, and its stages are not run, for a layer that is already searched); without it a K type or q4_0 ... q8_0 is `optiq`, any other
 type `plain`. `llama-quantize --recipe recipe.yaml` reads the same file as per-tensor type overrides (`--tensor-type` on the
 command line wins), and `--recipe-out` writes it, also from a real run. `optiq-layer` writes the recipe of what it
 quantized to `rows/optiq.yaml`, which `llama-quantize --optiq-dir` takes as authoritative for those tensors. A tensor that
