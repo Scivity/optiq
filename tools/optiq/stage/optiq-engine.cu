@@ -1223,6 +1223,18 @@ __global__ void k_scale_rows_by(float * W, int64_t T, int64_t R, const float * c
     W[i] *= c[i % T];
 }
 
+// flag[r] = 1 when some token of the slice has |D| above t of its row (row r of the launch is rowmap[r])
+__global__ void k_slice_violators(const float * D, int64_t T, const int * rowmap, const float * tvec, uint8_t * flag) {
+    __shared__ int any;
+    if (threadIdx.x == 0) any = 0;
+    __syncthreads();
+    const float t = tvec[rowmap[blockIdx.x]];
+    const float * d = D + (size_t) blockIdx.x * T;
+    for (int64_t i = threadIdx.x; i < T; i += blockDim.x) if (fabsf(d[i]) > t) any = 1;
+    __syncthreads();
+    if (threadIdx.x == 0) flag[blockIdx.x] = (uint8_t) any;
+}
+
 __global__ void k_square(const float * a, float * b, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) b[i] = a[i] * a[i];
@@ -1890,6 +1902,28 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         std::vector<int> brk;
         for (int64_t r = 0; r < R; ++r) if (broken(hB[r])) brk.push_back((int) r);
         if (brk.empty()) break;
+        if (grp && !getenv("OPTIQ_J_ALLROWS")) {
+            // A member changes the error only on the tokens of its slice, while a row of the group is broken by its worst token of
+            // the whole group. A broken row with no violating token in the slice cannot be mended by any move here: the member
+            // whose slice holds the violator does it. Only the rows with a violator in the slice are searched.
+            if (load_best()) return -1;
+            k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
+            CK(cudaMemcpy(drows, brk.data(), brk.size() * 4, cudaMemcpyHostToDevice));
+            uint8_t * dflag; DA(dflag, RC);
+            std::vector<int> mine;
+            std::vector<uint8_t> fl(RC);
+            for (size_t b0 = 0; b0 < brk.size(); b0 += (size_t) RC) {
+                const int64_t bc = std::min<int64_t>(RC, (int64_t) (brk.size() - b0));
+                if (build_D(0, bc, drows + b0)) return -1;
+                k_slice_violators<<<(unsigned) bc, 256>>>(dD, T, drows + b0, dt, dflag);
+                CK(cudaMemcpy(fl.data(), dflag, bc, cudaMemcpyDeviceToHost));
+                for (int64_t k = 0; k < bc; ++k) if (fl[k]) mine.push_back(brk[b0 + k]);
+            }
+            dfree(dflag);
+            if (verbose && it == 0) fprintf(stderr, "optiq-engine: broken rows %zu, with a violator in the slice %zu\n", brk.size(), mine.size());
+            brk.swap(mine);
+            if (brk.empty()) break;
+        }
         tail_progress.set(it + 1);
         if (show_progress) fprintf(stderr, "progress [%stail J] iteration %d/64 max, broken rows %zu/%lld\n", progress_prefix.c_str(), it + 1, brk.size(), (long long) R);
         if (load_best()) return -1;
