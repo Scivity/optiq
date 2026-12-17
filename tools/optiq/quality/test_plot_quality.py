@@ -83,11 +83,18 @@ model-OptiQ-Q4 1.0691 ± 0.0010 1.5350 ± 0.0100 3.3440 ± 0.0400 16.9600 ± 0.5
         self.assertAlmostEqual(own.values["hard"], 100 * 521 / 32438)
 
     def test_overlap_lines_of_a_detailed_run(self):
-        own, = self.parse(DETAIL + "TV ×          :    1.0691 ±   0.0010 x\nCVaR 1% TV ×  :    3.3440 ±   0.0400 x\nAnswer nats   :   16.9600 ±   0.5000\n")
+        own, = self.parse(DETAIL + "TV x          :    1.0691 ±   0.0010 x\nCVaR 10% TV x :    2.1000 ±   0.0200 x\nCVaR 1% TV x  :    3.3440 ±   0.0400 x\n"
+                          "Answer nats   :   16.9600 ±   0.5000   (e^-x is the chance that an answer stays on the reference's path)\n")
         self.assertEqual(own.values["tvx"], 1.0691)
+        self.assertEqual(own.values["c10x"], 2.1)
         self.assertEqual(own.values["c1x"], 3.344)
         self.assertEqual(own.values["answer"], 16.96)
         self.assertEqual(own.values["tv"], 5.2131)
+
+    def test_overlap_lines_with_the_multiplication_sign(self):
+        own, = self.parse(DETAIL + "TV ×          :    1.0691 ±   0.0010 x\nCVaR 1% TV ×  :    3.3440 ±   0.0400 x\n")
+        self.assertEqual(own.values["tvx"], 1.0691)
+        self.assertEqual(own.values["c1x"], 3.344)
 
     def test_title_is_model_name_without_quantization_or_shards(self):
         names = ["Qwen4-35B-A3B-Uncensored-OptiQ-AD-Q4_K_M-lean",

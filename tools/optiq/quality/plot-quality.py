@@ -178,7 +178,7 @@ def parse_log(path):
         for label, key in (
             (r"Mean\s+TV", "tv"), (r"CVaR 10% TV", "cvar10"),
             (r"CVaR 1% TV", "cvar1"), (r"Geomean LDD", "ldd"),
-            (r"TV ×", "tvx"), (r"CVaR 10% TV ×", "c10x"), (r"CVaR 1% TV ×", "c1x"), (r"Answer nats", "answer"),
+            (r"TV [x×]", "tvx"), (r"CVaR 10% TV [x×]", "c10x"), (r"CVaR 1% TV [x×]", "c1x"), (r"Answer nats", "answer"),
             (r"Same top token", "same"), (r"Mean\s+\|Δp\|", "dp"),
         ):
             match = re.match(rf"{label}\s*:\s*{PAIR}", line)

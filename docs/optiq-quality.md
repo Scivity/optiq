@@ -7,18 +7,18 @@ compared with it at every position of the continuation, not teacher-forced on a 
 but llama.cpp: the logits, the state the last layer hands to the vocabulary, and the output matrix.
 
 - [Run](#run)
+- [Comparison image](#comparison-image)
 - [Why not perplexity and KL divergence](#why-not-perplexity-and-kl-divergence)
 - [How it measures](#how-it-measures)
 - [The numbers](#the-numbers)
 - [The tokens that changed](#the-tokens-that-changed)
 - [Output](#output)
-- [Comparison image](#comparison-image)
 - [Files](#files)
 - [Requirements](#requirements)
 
 ## Run
 
-```
+```bash
 optiq-quality --ref-model model-bf16.gguf -m model-Q4_K_M.gguf -ngl 99
 ```
 
@@ -31,7 +31,7 @@ kinds of tasks (explanations, code in Python, C++, SQL, Rust, JavaScript and bas
 classification, rewriting, short creative writing, advice). Each prompt is rendered as a user message by the chat template of the model, up to the start of the answer, and the
 reference continues the answer greedily; the prefixes are of different lengths, up to `--prefix` tokens (256; a longer prompt is left out and said so).
 
-```
+```bash
 optiq-quality --ref-model model-bf16.gguf --prompts my-prompts.txt -m model-Q4_K_M.gguf     # your prompts, one on a line (\n is a new line)
 optiq-quality --ref-model model-bf16.gguf -f corpus.txt -m model-Q4_K_M.gguf                # windows of a text: --n-seq of --prefix tokens each, no template
 ```
@@ -40,7 +40,7 @@ optiq-quality --ref-model model-bf16.gguf -f corpus.txt -m model-Q4_K_M.gguf    
 
 The reference is made for the run and dropped at the end. To keep it, name a file:
 
-```
+```bash
 optiq-quality --ref-model model-bf16.gguf --ref ref.qref -m model-Q4_K_M.gguf     # makes ref.qref
 optiq-quality --ref ref.qref -m model-Q8_0.gguf                                   # uses it: no prompts, no bf16 model
 ```
@@ -223,14 +223,17 @@ The detailed output of one run also has the root mean square of Δp.
 
 One run prints a header with the quantizer, the main numbers with their errors, and the detail:
 
-```
+```text
 ====== optiq-quality: model against 16 sequences, up to 256 positions each (the answer ends at its end token) = 4096 positions, prefix 256 tokens ======
 Quantizer     : OptiQ (version 1), 486 tensors with searched rows [q4_K:60 q5_K:42 q6_K:14 q8_0:370], https://github.com/srose69/optiq
 Mean    TV    :   ... ± ... %
 CVaR 10% TV   :   ... ± ... %
 CVaR 1% TV    :   ... ± ... %
 Geomean LDD   :   ... ± ... x
-TV x, CVaR 10% TV x, CVaR 1% TV x, Answer nats   :   ... ± ...
+TV x          :   ... ± ... x
+CVaR 10% TV x :   ... ± ... x
+CVaR 1% TV x  :   ... ± ... x
+Answer nats   :   ... ± ...   (e^-x is the chance that an answer stays on the reference's path)
 ```
 
 followed by the blocks TV (mean, CVaR at 1 % and 0.1 %, maximum, percentiles, median), LDD (the same, and the share of positions below 1 with the
@@ -249,7 +252,7 @@ independent of each other, so the sequences are the unit).
 
 With several `-m` the run ends with three tables (the percentages, the geometric means with the answer nats, the flipped tokens) and the count of preserved continuations of every model. This is the first one (Qwen3-0.6B against its bf16 reference, 16 windows of a text, 4096 positions):
 
-```
+```text
 model             quantizer         GiB     bpw            Mean TV        CVaR 10% TV         CVaR 1% TV          Geomean LDD       Same top %
 Qwen3-0.6B-BF16   stock           1.400  16.001    0.0087 ± 0.0008    0.0398 ± 0.0030    0.0810 ± 0.0068     0.0086 ±  0.0008  100.000 ± 0.000
 Qwen3-0.6B-Q8_0   stock           0.744   8.502    1.0132 ± 0.0906    4.2290 ± 0.1863    7.7331 ± 0.5062     1.0925 ±  0.1005   99.023 ± 0.190
