@@ -2,13 +2,15 @@
 
 # OptiQ
 
-OptiQ is a quantizer for GGUF models. It searches the parameters of the ggml quantization types (the K-quants and `q4_0` ... `q8_0`: codes, sub-block multipliers,
+OptiQ is a quantizer for GGUF models. It searches the parameters of supported ggml K, legacy and IQ types (codes or codebook entries, signs, sub-block multipliers,
 fp16 scales) row by row on the GPU, so that the **output of the layer** stays close to the bf16 output on real activations. Every candidate move is scored
-on the exact distribution of the output error over a sample set of tokens, and the worst tokens are protected first, not the average. The result is an ordinary
+against the empirical distribution of the output error over a sample set of tokens, and the worst tokens are protected first, not the average. The result is an ordinary
 GGUF, the size of the stock quantization with the same recipe.
 
-**Searched formats:** `Q2_K` `Q3_K` `Q4_K` `Q5_K` `Q6_K` and `q4_0` `q4_1` `q5_0` `q5_1` `q8_0` ([details](#supported-formats)). The IQ types and everything else in a recipe
-(embeddings, the output head, routers) go through the stock ggml quantizer.
+**Searched formats:** `Q2_K`–`Q6_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`,
+`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS` ([details](#supported-formats)).
+Only staged layer tensors are searched; embeddings, the output head and unstaged tensors use the recipe's stock or keep policy.
+Routers are searched in their own stages before expert inputs are captured.
 
 > [!IMPORTANT]
 > **A tensor that takes long to heal: stop the run, give it more bits in that layer, resume.**
@@ -31,7 +33,7 @@ to a model family (its stages, the nodes of its graph, the layer cut) is a small
 **Relation to GPTQ.** GPTQ and OptiQ start from the same object. The squared output error of a row is $`e^\top G e`$, with $`G`$ the Gram
 matrix of the inputs, which GPTQ calls the Hessian of the layer's reconstruction error. GPTQ rounds the columns of a weight one after another
 on a uniform integer grid and passes each rounding error on to the columns still to come. OptiQ keeps $`G`$ and searches the parameters of the ggml
-K-quants directly (codes, sub-block multipliers, fp16 scales), scoring every move on the exact empirical distribution of the output error and not
+formats directly (codes or codebook entries, sub-block multipliers, fp16 scales), scoring every move on the exact empirical distribution of the output error and not
 only on its second moment, so the worst tokens are protected as well. The result is an ordinary GGUF.
 
 - [What it optimises](#what-it-optimises)
@@ -59,9 +61,12 @@ D_t = c_t \, a_t^{\top} e \; (+ R_t)
 ```
 
 where $`R_t`$ is the error that the *other* members of an output group put on the same output (see
-[below](#output-groups-the-moe-down-projection)); for a single tensor $`R_t = 0`$.
+[below](#output-groups-the-moe-down-projection)); it also contains reference and residual corrections when a group uses pull.
+For a single tensor $`R_t = 0`$ in J; its reference pull enters only the secondary energy.
 
 Two quantities of the vector $`D = (D_1, \dots, D_{T_O})`$ over the $`T_O`$ tokens of the output are used.
+For a dense tensor with paired inputs, the secondary energy uses $`D+u`$, where the clipped reference pull
+$`u=cW(A_q-A_v)+S`$ adds a linear term and a constant to the same Gram form. J still uses local D.
 
 **Second moment** (secondary objective). With $`\tilde A = \mathrm{diag}(c)\,A`$ and the Gram matrix
 $`G = \tilde A^{\top}\tilde A / T_O`$
@@ -73,12 +78,18 @@ $`G = \tilde A^{\top}\tilde A / T_O`$
 
 This is exact over the sample set: the full $`n \times n`$ matrix $`G`$ is used, not its diagonal (the diagonal is what an
 imatrix keeps), so correlations between input channels are accounted for. A slice that fewer than $`n`$ tokens reach has a
-rank-deficient $`G`$; there $`G`$ is shrunk towards its diagonal (see [Engine implementation](#engine-implementation)).
+rank-deficient $`G`$; there $`G`$ is shrunk towards its diagonal (see [Engine implementation](docs/engine.md)).
 
 **Tail of the output error** (primary objective). Let $`t_r`$ be the size of the *bf16* output of the row: its root mean
 square over the output tokens, $`t_r^2 = \frac{1}{T_O}\sum_t y_t^2`$ (no mean is subtracted; channel means are not
-zero). The reference $`y_t`$ is the output of the bf16 weights on the inputs the layer actually sees (see
-[the pipeline](#the-pipeline)).
+zero). With a paired vanilla capture, the reference $`y_t`$ is the output of the bf16 weights on the vanilla
+input $`a_{v,t}`$, reconstructed as $`a_t - \mathrm{Ad}_t`$. Without that capture it uses $`a_t`$.
+The local error tested by $`J`$ still uses the actual input $`a_t`$: upstream drift must not redefine the reference
+signal's size. The same threshold gates the pull; neither residual drift $`S`$ nor normalized-ray projection changes it.
+
+MoE references retain BF16 activations with their own routing. For a matching token and expert, an actual FP32
+activation inside the reference's BF16 rounding cell is treated as equal before multiplication. The pull therefore
+does not fit compression noise; differences outside that cell and changes in routing or gate weights remain.
 
 $`t_r`$ never counts below the error that no representation of the format avoids: the smallest step of an fp16 scale,
 $`2^{-24}`$, applied to every input channel, in root mean square over the tokens,
@@ -193,7 +204,8 @@ Each tier takes the *best* candidate among all its candidates (a parallel arg-mi
 returns the search to tier 1. A move is accepted only if it lowers $`f`$ by more than a tolerance
 $`\mathrm{tol} = 10^{-7}\sum_i \bigl(\lvert e_i (g_i - v_i)\rvert + 2\lvert v_i e_i\rvert\bigr) + 10^{-9}\sum_i G_{ii} x_i^2`$
 (a floor at the rounding noise of the output energy), so the descent terminates: the state space is finite and $`f`$
-strictly decreases. The result is a coordinate-wise local minimum of $`\kappa_2`$ on the real quantization lattice.
+strictly decreases. A pass descends until no supported move clears this tolerance, or its move limit is reached.
+Phase 2 makes at most eight passes; only rows accepted by the full objective continue to the next pass.
 
 After a tier-1 move $`g`$ changes by $`\delta\, G_{i,:}`$ (one row of $`G`$); after a multiplier move by $`S`$ rows; after an
 fp16 move by 256 rows, or, with $`z = G_{:,b}\,u`$ kept per super-block, by one scaled vector.
@@ -214,10 +226,32 @@ $`\delta\, g^{J}_i + \tfrac12 \delta^2 h^{J}_i`$. Every element takes its best m
 factor $`\theta`$ of the best of the row; the batch is then evaluated on the **exact** $`J`$ and $`\theta`$ is moved towards
 1 (fewer moves) until the exact $`J`$ improves. The linearisation only proposes, the exact distribution decides.
 
-**Starting points and safety.** Each row starts from the better of two quantizations by the lexicographic order above:
-the plain ggml quantization and ggml's imatrix path with $`\mathbb{E}\,a_i^2`$ of the slice inputs as weights (the plain
-start wins on about 40% of the rows of the experts of layer 0, so it is kept). After every pass of phase 2 the exact
-$`D`$ is recomputed with a GEMM; a row that broke or got worse keeps its previous state.
+**IQ moves.** IQ4 codes index a nonlinear value table. Grid IQ2/IQ3 formats move entire codebook entries and valid
+sign patterns, then try joint sub-block multiplier/entry changes and fp16 scales. Phase 1 uses the tilted curvature
+blocks of sub-blocks; each 8-weight unit's block is extracted from them. The default proposes the best model candidate.
+`OPTIQ_J_EXACT` additionally evaluates the three shortlisted unit candidates on actual tokens. Combined row proposals
+are always checked by recomputing J. Accepted rows leave subsequent probe packets; a broken row retires between
+iterations only when its model has no positive proposal. Rejecting all finite probes alone does not retire it.
+
+**Starting points and safety.** K and legacy rows compare plain ggml and imatrix-path starts by the lexicographic order.
+IQ rows use the imatrix-path start only. After a Phase 2 pass the exact D is recomputed; a row with a worse objective
+keeps its previous state. Phase 1 stops after at most 64 iterations, or after `OPTIQ_J_STALL` iterations without a new
+minimum broken-row count (default 4; 0 disables this early stop).
+
+**Pull to the vanilla output.** With a paired vanilla capture the upstream error that the input already carries is
+$`u = c\,W(A_q - A_v) + S`$ per row and token. It enters the search only through the energy: with $`D`$ the error of the tensor
+itself, $`\frac{1}{T_O}\sum_t (D_t + u_t)^2 = e^{\top}Ge + 2\,v^{\top}e + \frac{1}{T_O}\sum_t u_t^2`$ with $`v = \tilde A^{\top}u / T_O`$,
+so the descent keeps its $`G`$ and gets a linear term and a constant (`k_pull_k2`). The tail $`J`$, the broken tokens and the
+bound $`t_r`$ are evaluated on the local $`D`$ alone: the tail protects what the rounding of this tensor does, the pull
+only compensates what the upstream did. A token is left out of the pull of a row (its $`u_t`$ is set to zero) when
+
+- the pull alone is beyond $`t_r`$ (no weight of this tensor takes back an offset as large as the signal; the tail calls such a
+  token an outlier and protects it), or it is the first token of its sequence (the sink is never pulled);
+- after the tail has been searched, its own error is still beyond $`t_r`$: the tail could not bring it inside, and the energy will not.
+
+Both rules use the bound the search already has, no extra constant. The pull is built before phase 1 and rebuilt after it
+with the second rule, and the energy of every row is evaluated again. For projections consumed directly by RMSNorm the
+target is projected onto the reference ray per head, see [docs/pipeline.md](docs/pipeline.md).
 
 ## Output groups: the MoE down projection
 
@@ -228,271 +262,73 @@ error of the *sum*:
 D_{r,t} = \sum_{k \in \text{members}} c_{k,t}\; a_{k,t}^{\top} e_{k,r}
 ```
 
-with the real router weights and shared-expert gate as $`c_{k,t}`$. Stage 8 (`ffn_down_exps` with `ffn_down_shexp`)
-therefore treats the 256 experts and the shared expert as one **output group**:
+with the actual router weights and shared-expert gate as $`c_{k,t}`$. The architecture's group stage
+(`ffn_down_exps`, optionally with `ffn_down_shexp`) treats all routed and compatible shared experts as one **output group**.
+With a reference, D also includes the difference of original-weight outputs on Aq and Av, each with its own routing,
+plus residual drift in writer units. First positions retain only quantization error:
 
 - $`D`$ (rows $`\times`$ all tokens) lives on the GPU for the whole stage.
 - A member is taken out of the group, searched against the rest of the group ($`R_t`$ above), and put back. The host
   never sees $`D`$.
 - The group is first built from the imatrix-path quantization of every member. Then two sweeps, shared expert first,
-  then the experts; in a sweep a member starts from its current state and from the plain quantization.
+  then the experts in reverse index order. K/legacy members compare current and plain starts; IQ members use current rows only.
 - While one member is searched only its own $`T`$ tokens change. What the others put on the remaining tokens is constant,
   so its maximum, minimum and sum of squares are computed once; the objective of a candidate reads the $`T`$ slice
   tokens and the full token set is read only by rows whose error reaches the size of the output.
 - Rows (output channels) of the group never interact, which is what lets the stage be sharded by rows.
 
 `OPTIQ_CHECK=1` recomputes $`\kappa_2`$ from the group buffer after every member and compares it with the engine's own
-value: the relative difference is $`10^{-14}`$ in the runs below.
+value: the relative difference is $`10^{-14}`$ in the runs of [docs/verification.md](docs/verification.md).
 
 ## The pipeline
 
-`optiq-layer` loads the model once and quantizes layer by layer.
+`optiq-layer` loads the model once and quantizes layer by layer using samples from the vocabulary and a text file.
+Stages capture inputs and quantize weights in graph order, carrying the quantized residual and its distance from the vanilla stream when applicable.
+The engine writes raw rows that `llama-quantize --optiq-dir` assembles into a GGUF.
 
-1. **Sample set.** The protected set is the whole vocabulary, not a corpus (a corpus is a special case of it, and tokens
-   cannot be weighted by frequency). Sequences of tokens cut from a stream of random permutations of the vocabulary (control and
-   end-of-generation tokens excluded, BOS in front), so every token of it appears once before any token appears twice; by default
-   there are enough of them to cover the whole vocabulary once (`--ol-seqs N` sets a number of your own), plus `--ol-chunks` chunks of a text
-   file, all of length `-c`. Every position of every sequence is one sample of the state the layer sees. For a vocabulary of 65 536 tokens and
-   chunks of 512 this is 128 random sequences, with 20 chunks of text 148 sequences, 75 776 tokens.
-2. **Carried stream.** The target of a row is the bf16 weights applied to the inputs the layer really gets. The
-   residual stream entering layer $`L`$ is the output of the already quantized layer $`L-1`$
-   (the graph is cut with `QS_START` / `QS_STOP`; the stream is injected over the `hc_init` node). Layers
-   $`0 \dots L-1`$ are not recomputed, so the cost of a layer does not depend on its depth.
-3. **Stages in graph order.** The weights of a layer are quantized in the order the graph uses them, and *earlier
-   stages are already swapped into the loaded model* when the inputs of a later stage are captured. A stage holds
-   weights none of which reads the output of another; it scores each weight at its own output, except a MoE group,
-   which is scored at the MoE output as one [output group](#output-groups-the-moe-down-projection). The stages of each
-   architecture are listed in [Architectures](#architectures); a layer skips the weights it does not have.
-4. **Capture.** Before each stage the layer is run over the whole sample set and the inputs of the stage's matmuls are
-   copied into bounded RAM storage or temporary file mappings. The observer callback returns `false` as soon as the stage has what it
-   needs, ggml aborts the rest of the graph, and llama reports status 2; the "failed to compute graph" lines in the log
-   are this early stop, not errors. Weights fed by the same graph node (gate and up of an expert) share one dump. The dumps
-   and the carried streams of a layer have to fit the RAM budget together ([Memory and transfers](#memory-and-transfers)).
-5. **Quantize and swap.** The engine returns raw ggml rows; they are written into the loaded model's tensors, and the
-   next stage and layer see them. Rows are also written to `--ol-out/<tensor>.q`.
-6. The weights of the next layer (bf16 to float and the plain quantization, which does not depend on activations) are
-   prepared by a background thread while the GPU works on this one.
-
-The result of a run is a set of raw row files `<tensor>.q`; `llama-quantize --optiq-dir` assembles them into a GGUF (step 5 below).
+Details: [docs/pipeline.md](docs/pipeline.md).
 
 ## Architectures
 
-An architecture is one folder, `tools/optiq/arch/<name>/arch.cpp`, with one table (`optiq_arch`, `arch/arch.h`):
+An architecture is one folder, `tools/optiq/arch/<name>/arch.cpp`, with a stage table; the graph side is `src/models/optiq-cut.h`.
+The full description, per-model notes and how to add an architecture are in [docs/architectures.md](docs/architectures.md).
 
-| field | meaning |
+<details><summary>Supported architectures</summary>
+
+| GGUF names | stage description |
 |---|---|
-| `names` | `general.architecture` values of the GGUF it serves |
-| `stages` | weights per stage in graph order (names without `blk.<L>.` and `.weight`), and which stage is a MoE group |
-| `out_node` | graph node of the stream that leaves layer $`L`$ (`<out_node>-<L>`) |
-| `inject_node` | node overwritten with the carried stream when the graph starts above layer 0 |
-| `moe_weights_node`, `shexp_gate_node` | where the router weights and the shared expert gate are read (an empty gate: not gated) |
+| `qwen4exp` | [Qwen4](tools/optiq/arch/qwen4exp/arch.cpp): PLE, HC mixers, attention/GDN, router, dense/MoE FFN |
+| `qwen3`, `qwen35`, `qwen35moe` | [Qwen3/3.5](tools/optiq/arch/qwen35/arch.cpp) |
+| `qwen3moe`, `qwen3next` | [Qwen3 MoE](tools/optiq/arch/qwen3moe/arch.cpp), [Qwen3Next](tools/optiq/arch/qwen3next/arch.cpp) |
+| `deepseek4`, `deepseek41` | [DeepSeek4](tools/optiq/arch/deepseek4/arch.cpp), [DeepSeek4.1](tools/optiq/arch/deepseek41/arch.cpp) |
+| `deepseek2`, `mistral4`, `mistral-large4` | [DeepSeek2/Mistral4](tools/optiq/arch/mistral4/arch.cpp), [Mistral Large4](tools/optiq/arch/mistral_large4/arch.cpp) |
+| `glm4moe`, `glm5-next` | [GLM4 MoE](tools/optiq/arch/glm4_moe/arch.cpp), [GLM5 Next](tools/optiq/arch/glm5_next/arch.cpp) |
+| `granitemoe`, `hy_v4_flash`, `laguna` | [Granite MoE](tools/optiq/arch/granite_moe/arch.cpp), [HY V4](tools/optiq/arch/hy_v4_flash/arch.cpp), [Laguna](tools/optiq/arch/laguna/arch.cpp) |
+| `minimax-m2`, `minimax-m3`, `muse-glimmer` | [MiniMax M2](tools/optiq/arch/minimax_m2/arch.cpp), [M3](tools/optiq/arch/minimax_m3/arch.cpp), [Muse Glimmer](tools/optiq/arch/muse_glimmer/arch.cpp) |
+| `nemotron`, `nemotron_h`, `nemotron_h_moe` | [Nemotron](tools/optiq/arch/nemotron/arch.cpp), [H](tools/optiq/arch/nemotron_h/arch.cpp), [H MoE](tools/optiq/arch/nemotron_h_moe/arch.cpp) |
+| `phi3`, `phimoe` | [Phi3](tools/optiq/arch/phi3/arch.cpp), [Phi MoE](tools/optiq/arch/phimoe/arch.cpp) |
+| `rwkv7`, `arwkv7` | [RWKV7](tools/optiq/arch/rwkv7/arch.cpp), [ARWKV7](tools/optiq/arch/arwkv7/arch.cpp), with a shared time-mix helper |
+| `inkling2`, `inkling2_loop` | [Inkling2](tools/optiq/arch/inkling2/arch.cpp) |
+| `lfm2`, `lfm2moe`, `lfm3` | [Liquid LFM](tools/optiq/arch/lfm/arch.cpp) |
+| `gemma4` | [Gemma4](tools/optiq/arch/gemma4/arch.cpp) |
 
-`arch/registry.cpp` includes the folders and looks an entry up by the architecture of the model; the layer driver and
-`optiq-stage` take everything else from it.
-
-The graph side is one helper, `src/models/optiq-cut.h`: `QS_START` / `QS_STOP` cut the graph to the layers $`[first, last]`$,
-the stream entering $`first`$ is a node `optiq_in` that the tool overwrites from its eval callback, and the graph ends at
-the output of layer $`last`$. In a graph builder this is three lines (`enter` after the embedding, the loop bounds, `leave`
-after the loop); with the variables unset nothing changes.
-
-| architecture (`general.architecture`) | models | stages (graph order) |
-|---|---|---|
-| `qwen4exp` | Qwen3.8 / Qwen4 | `hc_attn_down_inject`; `hc_attn_up`; `attn_qkv_gate`, `attn_q`, `attn_k`, `attn_v`, `ssm_beta_alpha`; `ssm_out`, `attn_output`; `hc_ffn_down_inject`; `hc_ffn_up`; gate and up of the experts and the shared expert; **group** (`ffn_down_exps`, `ffn_down_shexp`) |
-| `qwen3`, `qwen35`, `qwen35moe` | Qwen3 (dense), Qwen3.5, Qwen3.6 | qkv / z / beta / alpha (gated delta net) or q / k / v (attention); `ssm_out`, `attn_output`; gate and up (dense, experts, shared expert); `ffn_down`; **group** |
-| `nemotron_h`, `nemotron_h_moe` | Nemotron 3 Nano, Nemotron 3.5 | `ssm_in`, attention q / k / v, `ffn_up`, `ffn_latent_down`, `ffn_up_shexp`; `ssm_out`, `attn_output`, `ffn_down`, `ffn_up_exps`; **group** (`ffn_down_exps`, `ffn_down_shexp`); `ffn_latent_up` |
-| `inkling2`, `inkling2_loop` | Inkling 2 (Mini is a looped model) | q, k, v, relative-position, sink and gate projections, K / V convolution projections; `attn_output`; `ffn_gate_up_exps`; **group** (`ffn_down_exps`) |
-| `lfm2`, `lfm2moe`, `lfm3` | Liquid LFM2, LFM2.5, LFM3 | short convolution `in_proj` or attention q / k / v (and the head gate `attn_gate` of `lfm3`); `shortconv.out_proj`, `attn_output`; gate and up (dense, experts); `ffn_down`; **group** (`ffn_down_exps`, no shared expert) |
-| `gemma4` | Gemma 4 | q / k / v; `attn_output`; gate and up (dense branch, experts); `ffn_down`; **group** (`ffn_down_exps`, no shared expert); per-layer embedding gate and projection |
-
-Details that follow from the models:
-
-- **Rows that are not whole super-blocks.** The K-quants store blocks of 256 inputs. A weight whose input width is not a
-  multiple of 256 (Nemotron 3 Nano has 3136) is padded with zero channels to the next multiple, and the activations
-  get the same zero channels, so the padded channels change neither the output error nor $`G`$. `llm_graph_context`
-  pads the activation with zeros before a matmul whose weight is wider than it, so a model with padded rows runs.
-- **Latent MoE.** When the routed experts work in a narrower space than the model (Nemotron: `ffn_latent_down` /
-  `ffn_latent_up`), the group is scored at the latent output and the shared expert, which writes to the full width, is
-  scored at its own output.
-- **MTP / NextN blocks stay as they are.** The extra block after the last layer (the draft head for speculative decoding,
-  `blk.<n_layer>.nextn.*` and its own attention and MoE) is not part of the main graph; the loader reports it as "unused
-  tensor ... ignoring" and OptiQ does not touch it (it is small, and the acceptance rate of the drafted tokens depends on its accuracy).
-- **Gemma 4 26B-A4B-it.** Its bf16 perplexity on wikitext is 22 653 (512 tokens) and one tensor in q6_K already gives a KL divergence of about 0.4:
-  the instruction-tuned model is degenerate on plain text, so a comparison against bf16 on raw text does not tell its quantizations apart. All stages run.
-- **Shared KV (Gemma 4).** The last layers of the small models read the KV cache of an earlier layer instead of
-  computing their own. The graph of such a layer starts at the layer it reads from, and the stream entering that layer
-  is kept from the sweep. Their `attn_k` / `attn_v` are not used by the graph and get the plain quantization.
-- **Looped models (Inkling 2 Mini, `inkling2_loop`).** The core layers $`[s, e)`$ run $`P`$ times, once per pass, with the same
-  weights, and the passes depend on each other through a bank of the earlier pass. The weights of a core layer therefore see
-  the inputs of every pass: the driver runs the whole graph from the embeddings (the layers below are already quantized),
-  dumps a core weight on every use (the nodes of the later passes are named after the cache slot, which is mapped back to
-  the physical layer), and stops the graph when the stage has all $`P`$ visits. A group stage treats the visits as more
-  samples. The layers outside the core run once. Layers of the cache slots are placed on the devices of the layers whose
-  weights they use, so `-ts` splits the physical layers.
-- **Attention residuals over blocks (Inkling 2).** A layer reads a learned mix of the inputs of the block starts
-  (layers $`0, b, 2b, \dots`$, $`b`$ = `attn_res_block_size`) and of its own stream. The state between layers is therefore
-  the stream plus those inputs: the driver keeps the streams entering the block starts and the cut graph takes them in
-  nodes `optiq_blk<j>` next to `optiq_in`.
-- **Per-layer inputs** (the embedding path of the small Gemma 4 models) are built from the embeddings, not from the
-  carried stream; the cut injects after them.
-
-### Adding an architecture
-
-1. Its graph builder in `src/models`: include `optiq-cut.h`, `inpL = cut.enter(ctx0, inpL)` after the embedding, loop
-   `for (int il = cut.first; il < cut.end(n_layer); ++il)`, `if (cut.leave(gf, res, inpL)) return;` after the loop.
-   Note the cb name of the stream that leaves a layer.
-2. `tools/optiq/arch/<name>/arch.cpp`: the table above (list the weights per stage in the order the graph reads them).
-3. Add it to `arch/registry.cpp`.
+</details>
 
 ## Engine implementation
 
-`tools/optiq/stage/optiq-engine.cu`, driven by `optiq-stage.cpp`.
+The descent uses one GPU block per row, with a register kernel for eligible rows, and evaluates the tiers without matrix-vector products.
+Each worker thread has its own stream and cuBLAS handle, with stream-ordered memory; MoE groups are sharded over GPUs in two build passes and two search sweeps.
+Gram matrices are built in fp32 by cuBLAS, with shrinkage for slices reached by few tokens.
+The RAM budget offloads to file mappings, while transfers use pinned buffers and DMA.
 
-- **One block per row** for the descent. Rows of 512, 1024, 2048 and 4096 weights use the register kernel `k_k2_reg`:
-  a thread owns groups of four consecutive weights (`float4` loads of $`G`$, $`G_{jj}`$, $`G_{bb}`$), keeps $`g`$, the
-  effective step $`d(\ell - o_s)`$ and $`w_q = G_{jj}(q - o_q)`$ in registers and the four codes of a group in one 32-bit
-  register; $`G_{ii}`$ and the block sums of $`G_{jj}`$ are in shared memory. All indices are 32-bit. Other widths use the
-  plain kernel `k_k2_descent`. A move is evaluated with warp shuffles and ping-pong shared slots, so a tier-1 move
-  needs few barriers.
-- **Tier 2 without a matrix-vector product.** For a multiplier $`\ell_j`$ both $`u^{\top}g`$ and $`u^{\top}G_{jj}u`$ reduce
-  to segmented sums over the sub-block of $`(q-o_q)\,g`$ and $`(q-o_q)\,w_q`$; for $`m_j`$ to $`\sum g`$ and the sum of the
-  entries of $`G_{jj}`$. Tier 3 reads $`w_d = G_{bb}u_d`$ and $`w_m = G_{bb}u_m`$, which the moves maintain incrementally;
-  for rows of 512 weights the vectors $`z = G_{:,b}u`$ are kept in shared memory, so an fp16 move updates $`g`$ with one
-  vector instead of 256 rows of $`G`$.
-- **Host.** Every worker thread has its own default stream (`--default-stream per-thread`), cuBLAS handle and cached
-  device state; memory comes from the stream-ordered pool (`cudaMallocAsync`, no device-wide synchronisation on
-  free). Four workers per device prepare starting points ahead of the admitted GPU search workspace.
-  The gate and up tensors of one expert share one upload of $`A`$ and one Gram matrix.
-- **Stage 8** gives every GPU its share of the rows of the group (equal, or in proportion to the memory that fits; when it
-  does not fit, more shards run one after another), so the input rows of an expert cross the PCIe bus once per pass: two
-  passes build the group (its bf16 output, for the row sizes $`t_r`$, then the error of the starts) and two sweeps search.
-  The host side of a member (gather on all cores, imatrix start, its error) runs `OPTIQ_AHEAD` members ahead of the device.
-- **Gram matrices** are built with cuBLAS SGEMM in fp32 with the $`1/T_O`$ normalisation (shrunk as described next for slices with $`T < n`$); reductions that feed the
-  saddle points use two-float compensated sums.
-- **Shrinkage of $`G`$ for slices that few tokens reach.** With $`T < n`$ tokens $`G`$ has rank at most $`T`$: $`\kappa_2`$ is blind to
-  the directions outside the span of the tokens, and a move along one of them costs nothing (an fp16 scale can run
-  away to a value that is exact on the sample and meaningless elsewhere). For such slices $`G`$ is replaced by
-  $`G_{\mathrm{eff}} = (1-\rho)\,G + \rho\,\mathrm{diag}(G)`$ with the Ledoit-Wolf intensity $`\rho`$ of the estimator of
-  $`S = (c \circ A)^{\top}(c \circ A)/T`$ (the summed sampling variances of its off-diagonal entries over their squared
-  size; $`\rho = 1`$ for one token), a closed form without tuned constants. Slices with $`T \ge n`$ keep the exact $`G`$.
-
-### Memory and transfers
-
-- **Budget.** The dumps of a stage and the carried streams live in RAM blocks counted against `OPTIQ_RAM_MB` (default 75% of
-  what is available at the start: `MemAvailable`, and the room under the memory limit of the cgroup if there is one); what does
-  not fit goes to an unlinked scratch file mapping (`OPTIQ_OFFLOAD_DIR`, the space is reserved up front, so a full disk is an
-  error and not a later fault). A freed block of 256 MiB or more is kept for the next buffer of about its size, so a stage does
-  not page-fault 50 GiB again. A pooled block is unpinned and marked `MADV_FREE`: it comes back with its pages when nobody wants
-  the memory, and the kernel takes them for the page cache when somebody does (the table of the PLE layer is read through it);
-  it is given back to the system when a claim needs the room.
-- **Reserve.** The budget counts the dumps and the streams; a run also has pinned buffers, the arrays of the MoE stages, the
-  host vectors of the engine and the retention of the allocator. When the memory that is really available falls below a
-  reserve (`OPTIQ_RAM_RESERVE_MB`, default the larger of 8 GiB and a twelfth of the memory) the kernel evicts the code and the
-  libraries of the process and everything stops, and a hypervisor or a container kills what exceeds its limit, so the reserve is
-  never handed out, and the process as a whole stays under a ceiling (`OPTIQ_RAM_CEILING_MB`, default 80% of the memory the
-  machine reports: a container shows no limit of the hypervisor above it, which can kill the machine at a footprint that the
-  system calls available): a buffer that would use the reserve or the ceiling goes to a file, the input rows of an expert and the members of the MoE group are
-  taken under a reservation (`OPTIQ_RAM_WAIT_S`, default 120, after which a waiting one goes on and says so; what is only
-  prepared ahead is not taken when it does not fit), and a monitor thread gives the pool and the heap back whenever the
-  available memory is below the reserve. If it stays below a quarter of the reserve for `OPTIQ_RAM_ABORT_S` seconds (default 30;
-  0 turns it off) the run stops itself at the next batch, expert or member and says how to continue (`--ol-from` and
-  `--ol-load-rows`): the rows of the finished layers are on disk, and a stop of the run costs one layer, a kill of the machine
-  costs the run.
-- **Allocator.** glibc keeps what a thread freed in the arena of that thread, and with a thread per member and blocks of
-  1-32 MiB the process grew by gigabytes per layer. A block of 1 MiB or more gets its own mapping (the threshold is fixed:
-  glibc raises it to 32 MiB by itself), the arenas are few, and the heap is trimmed at the end of every stage
-  (`OPTIQ_MALLOC_TUNE=0` leaves glibc as it is). The log has a `memory:` line at the start of every stage and layer: resident
-  anonymous memory, the budget and its pooled part, what malloc holds and what it keeps free, what is available.
-- **Carried stream.** In the pass that makes the stream of the next layer, a sequence of the stream that enters is freed as soon as
-  its batch has been decoded, so the two streams are not both resident.
-- **Sizing.** A token costs 4 x channels bytes in the carried stream and as much in the dump of a stage: 32 KiB each at a
-  width of 8192 (the hyper-connection stages of `qwen4exp`). Both have to be resident for a layer to run at the speed of RAM,
-  which is about 1.1 M tokens on 110 GB. Beyond that the dump becomes a file mapping, which cannot be pinned and is read at
-  the speed of the disk (the first stage of a layer is then many times slower than with the dump in RAM).
-- **Capture.** The decoder copies a tensor into one of two pinned buffers and goes on; a writer thread moves it into the
-  dump through a pool of copy workers (`OPTIQ_COPY_THREADS`), and the carried stream of the next batch is prepared on another
-  thread while the GPU decodes. Only the decoder touches the llama context, and every accepted write is drained before the
-  stage is quantized.
-- **Transfers.** An activation matrix that does not fit the GPU next to the model is read in tiles through two slots (the
-  next tile is copied while the previous one is used). One of 4 GiB or more is registered with the driver once per block and
-  read in place by the DMA engine, at the rate of the PCIe link: no staging copy on the CPU, which both GPUs would share the
-  memory bandwidth of the host for. The Gram matrix, the gradients and the tail objective still run over
-  all tokens, and the error of a row keeps all of them.
-- **Device memory.** The stream-ordered pool keeps at most `OPTIQ_POOL_KEEP_MB` of what was freed; the transfer slots of a
-  thread live between calls (`cudaHostAlloc` and `cudaFree` synchronise the whole device); every temporary is released on
-  the error paths. The engine takes one search workspace per GPU at a time, from what the GPU has free at that moment; a call
-  that fails for want of device memory (it can be gone between the measurement and the request) is run again with half of the
-  workspace, up to three times, which streams the matrix in tiles and batches the output rows finer. A member of an output group
-  is not repeated, it has changed the error of the group by then; the buffer of the group is allocated again after the pool has
-  been given back.
+Details: [docs/engine.md](docs/engine.md), [memory and transfers](docs/engine.md#memory-and-transfers).
 
 ## Performance
 
-Hardware: one server with 2 GPUs of sm_89 with 48 GB each, CUDA 12.4. Model: Qwen4-35B-A3B bf16. Sample set: about 1.0 M tokens
-(1011 sequences of 1024: the vocabulary once and 768 chunks of the text, `--ol-par 8`), q4_K. Times are of a whole run
-(`optiq-layer`, layers one after the other); the stages are those of layer 4, an ordinary layer.
+Historical benchmarks give per-stage capture and search times for Qwen4-35B-A3B on two GPUs, alongside comparisons of quantization types.
+These historical measurements do not predict the current search time or quality.
 
-| what | time |
-|---|---|
-| layer 4, stage 1 (attention), capture + search | 15.1 + 17.2 s |
-| stage 2 | 5.3 + 0.8 s |
-| stage 3 | 6.3 + 11.8 s |
-| stage 4 | 7.6 + 7.6 s |
-| stage 5 | 8.7 + 17.2 s |
-| stage 6 | 6.6 + 0.8 s |
-| stage 7, gate and up of all experts | 24.0 + 26.7 s ($`\kappa_2`$ 3.0042e-4 / 2.8737e-4) |
-| stage 8, down experts + shared expert, 2 sweeps, 2 GPUs | 13.1 + 39.3 s ($`\kappa_2`$ 6.7478e-7 / 6.2036e-7 after the sweeps) |
-| capture, 8 stages of one layer | about 87 s |
-| layer 4, all 8 stages and the carried stream, 2 GPUs | 237.9 s |
-| layer 0 | 218.2 s |
-| layer 1 (the PLE layer: the only one with `ple_key` and `ple_value`, its 20 GB table is read through the page cache) | 845.9 s |
-| layers 22, 32, 33, 35 (heavy: a tensor that takes long to heal, see the first note at the top) | 780-1136 s |
-
-The other layers take 166-370 s, layer 6 403 s.
-
-> [!NOTE]
-> The numbers are approximate and may differ on other models and other hardware; I hope they will be faster, since I keep
-> optimising, and I do not always update this table. They are here as examples, so that it does not look like pretty mathematics
-> that barely works for a week.
-
-What the speed rests on:
-
-1. The error of the output group stays on the device for the whole stage; members are swapped in and out there, and row
-   copies are one masked kernel. Device memory comes from a pool and every worker has its own stream.
-2. The capture builds the PLE embedding gather (a 20 GB table) only when the PLE layer is inside `QS_START..QS_STOP`.
-3. Four workers per device keep the CPU (starting points) and the GPU (descent) busy together.
-4. The weights and their plain quantization depend on nothing the capture produces, so a background thread prepares
-   them for the next layer while this one runs.
-5. The register kernel, 32-bit indices, `float4` loads and the maintained vectors $`w_d, w_m, w_q`$ and $`z`$ (see
-   [Engine implementation](#engine-implementation)).
-
-Where the time goes: in stage 7 about three quarters of the descent time is the update of $`g`$ by rows of $`G`$, and the
-wall time is bound by the CPU side, the two starting quantizations per slice. Several sequences per decode (`--ol-par`)
-give the same $`\kappa_2`$ and the same time as one.
-
-Quantization types on the same dump (stage 4, `ssm_out`, 2048 rows): mean $`\kappa_2`$ falls monotonically with the width,
-
-| type | q2_K | q3_K | q4_K | q5_K | q6_K |
-|---|---|---|---|---|---|
-| $`\kappa_2`$ | 1.64e-3 | 4.38e-4 | 1.14e-4 | 2.84e-5 | 7.27e-6 |
-| broken rows at the start, at the end | 1214, 153 | 151, 3 | 0, 0 | 0, 0 | 0, 0 |
-
-These numbers were not updated after the later changes to the search; the current ones should be lower.
-
-q2_K and q3_K are heavier: more broken rows and longer descents (stage 7 of layer 0 took about 40 s for q2_K against
-about 11 s for q4_K in the same driver).
-
-Time of one layer of Qwen4-35B-A3B (layer 3, 500 chunks of 512, 2 GPUs of sm_89 with 48 GB each), capture plus search, by stage. Gate and up
-at q2_K and down at q3_K against q3_K and q4_K: the lower the type, the more broken rows and the longer the descent. The
-third column is the same recipe as the second with the rule that a member of an output group searches only the broken rows
-that have a violating token in its slice (stage 8; `OPTIQ_J_ALLROWS=1` turns it off).
-
-| stage (weights) | q3_K / q4_K | q2_K / q3_K | q2_K / q3_K, slice rule |
-|---|---|---|---|
-| 1 (attention) | 17.3 s | 17.5 s | 19.2 s |
-| 5 | 12.8 s | 12.6 s | 12.8 s |
-| 7 (gate, up of the experts) | 23.2 s | 51.0 s | 50.5 s |
-| 8 (down of the experts, shared expert, MoE output group) | 69.9 s | 509.6 s | 122.8 s |
-| the whole layer | 143.0 s | 609.8 s | 224.5 s |
+Details: [docs/performance.md](docs/performance.md).
 
 ## Supported formats
 
@@ -516,14 +352,23 @@ quantization (the vanilla rules fall back to them: Q4_K to q5_0, Q5_K to q5_1, Q
 | q5_1 | 32 | 0..31 | 0 | $`d`$ | yes |
 | q8_0 | 32 | 0..255 (int8 + 128) | 128 | $`d`$ | no |
 
-The IQ types are **not** supported: there a code is an index into a codebook, so "$`q \pm 1`$" is not a defined move and
-a different move set would be needed. `optiq-fmt-test` checks the layouts against ggml: for each type it quantizes
-random rows with ggml, unpacks and repacks them (bytes must come back unchanged) and rebuilds the weights from the
-fields with the formula above (they must equal ggml's dequantization).
+IQ formats have dedicated moves:
+
+| types | block | sub-block | representation |
+|---|---:|---:|---|
+| IQ4_NL | 32 | 32 | 16-value nonlinear table; one fp16 scale |
+| IQ4_XS | 256 | 32 | same table; signed 6-bit sub-block multipliers |
+| IQ2_XXS | 256 | 32 | 8-weight codebook entries; even sign parity |
+| IQ2_XS | 256 | 16 | 8-weight codebook entries; even sign parity |
+| IQ2_S | 256 | 16 | 8-weight codebook entries; free signs |
+| IQ3_XXS | 256 | 32 | 4-weight codebook entries; even sign parity per 8 weights |
+| IQ3_S | 256 | 32 | 4-weight codebook entries; free signs |
+
+`optiq-fmt-test` checks all supported layouts against ggml: byte-exact unpack/repack and independently decoded values.
 
 ## Build and usage
 
-```
+```bash
 ./build.sh              # CUDA for the native GPU plus CPU
 ARCH=89 ./build.sh      # CUDA for a given compute capability
 CUDA=0 ./build.sh       # CPU only (the engine and optiq-layer need CUDA)
@@ -544,7 +389,7 @@ model: the search takes about a minute on one GPU); for another model change the
 
 **Step 0. Build** (once).
 
-```
+```bash
 git clone https://github.com/srose69/optiq && cd optiq
 ./build.sh
 export PATH=$PWD/build/bin:$PATH        # llama-quantize, optiq-layer, llama-perplexity ... from here on
@@ -552,14 +397,14 @@ export PATH=$PWD/build/bin:$PATH        # llama-quantize, optiq-layer, llama-per
 
 **Step 1. The model as a bf16 GGUF.** Download one or convert one:
 
-```
+```bash
 hf download unsloth/LFM2.5-8B-A1B-GGUF LFM2.5-8B-A1B-BF16.gguf --local-dir models      # a ready bf16 GGUF
 python convert_hf_to_gguf.py /path/to/hf-model --outtype bf16 --outfile models/model-bf16.gguf    # or your own
 ```
 
 Check that the architecture is one OptiQ knows (the list is in [Architectures](#architectures)):
 
-```
+```bash
 python gguf-py/gguf/scripts/gguf_dump.py --no-tensors models/model-bf16.gguf | grep general.architecture
 #  general.architecture = 'lfm2'
 ```
@@ -578,7 +423,7 @@ write("heldout", "test", "pansophia-heldout.txt")          # the measurement, st
 
 **Step 3. The recipe**: the type of every tensor. Pick one:
 
-```
+```bash
 # a. what stock llama-quantize would do for a format (Q4_K_M here); same options as you will give in step 5
 llama-quantize --dry-run --recipe-out recipe.yaml models/model-bf16.gguf Q4_K_M
 # b. the exact recipe of a quantized file you want to match (unsloth UD-*, for example): straight from the Hugging Face
@@ -595,7 +440,7 @@ the text (`--ol-chunks 100`). The search takes the first chunks of its file and 
 must be different files: Pansophia's blends and its held-out set are. On one 48 GB GPU a whole model takes about a minute for 350M parameters, four minutes for 1.7B and eight minutes for an 8B MoE
 with `--ol-seqs 100 --ol-chunks 20`.
 
-```
+```bash
 optiq-layer -m models/model-bf16.gguf -f pansophia.txt -c 512 -ngl 99 \
     --ol-model models/model-bf16.gguf --ol-recipe recipe.yaml
 ```
@@ -609,7 +454,7 @@ the runs into the same `rows/` (`--ol-from 0 --ol-to 19`, then `--ol-from 20 --o
 
 **Step 5. The GGUF.** The same `llama-quantize` as in step 3a, with the recipe and the rows:
 
-```
+```bash
 llama-quantize --recipe recipe.yaml --optiq-dir rows models/model-bf16.gguf model-optiq Q4_K_M
 #  -> model-optiq-Q4_K_M.gguf   (the format is added to the name; with --keep-split: model-optiq-Q4_K_M-00001-of-0000N.gguf)
 ```
@@ -626,13 +471,13 @@ option of `llama-quantize` works (`--imatrix`, `--tensor-type`, `--keep-split`, 
 
 Several models go into one table and one image (`-f text` takes windows of a text instead, `--prompts file` your own prompts):
 
-```
+```bash
 optiq-quality --ref-model models/model-bf16.gguf -m model-optiq-Q4_K_M.gguf -m stock-Q4_K_M.gguf -ngl 99 --out quality     # quality.png
 ```
 
 For the mainstream metrics, perplexity and KL divergence, which is what quantizations are usually reported in, use `llama-perplexity` as it is:
 
-```
+```bash
 W=pansophia-heldout.txt
 llama-perplexity -m models/model-bf16.gguf -f $W -c 512 -ngl 99 --chunks 20 --kl-divergence-base base.kld
 llama-perplexity -m model-optiq-Q4_K_M.gguf -f $W -c 512 -ngl 99 --chunks 20 --kl-divergence-base base.kld --kl-divergence
@@ -646,7 +491,7 @@ The sections below describe every option and the details of each step.
 
 **Whole model, layer by layer**
 
-```
+```bash
 optiq-layer -m model-bf16-00001-of-00003.gguf -f pansophia.txt -c 512 -ngl 99 \
     --ol-model model-bf16-00001-of-00003.gguf --ol-model model-bf16-00002-of-00003.gguf --ol-model model-bf16-00003-of-00003.gguf \
     --ol-chunks 100 --ol-type q4_K
@@ -654,16 +499,21 @@ optiq-layer -m model-bf16-00001-of-00003.gguf -f pansophia.txt -c 512 -ngl 99 \
 
 `-m` loads the model for the forward passes; `--ol-model` lists every shard again for the weight reader of the engine.
 `--ol-from` and `--ol-to` are the first and the last layer (default: the whole model), `--ol-out` the directory of the
-results (default `rows`). `--ol-type` is the type of the run (q2_K ... q6_K and q4_0, q4_1, q5_0, q5_1, q8_0; default q4_K); `--ol-recipe` gives a
+results (default `rows`). `--ol-type` selects any [supported format](#supported-formats), default `q4_K`; `--ol-recipe` gives a
 type per tensor instead (below). `--ol-par N` decodes N sequences per batch (default 4), `--ol-seed` the random sample
 set, `--ol-device` one GPU (default all; `CUDA_VISIBLE_DEVICES=0` keeps a small model on one card). `--ol-no-quant --ol-dir dir` only captures the stage inputs to `dir/L<layer>.s<stage>/` for analysis.
 
 **One stage from dumped inputs**
 
-```
+The standalone `optiq-stage --qtype` parser currently accepts `q2_K` through `q6_K`. Its disk-input path has no paired
+vanilla capture. The layer driver supports the full format list and passes its paired reference in memory.
+
+```bash
 optiq-stage --model shard1.gguf --model shard2.gguf --layer 0 --dump /dev/shm/ol/L0.s7/ad. --out out --stage 7 --qtype q4_K
 optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix imatrix.gguf]    # ggml's own quantization
 ```
+
+<details><summary>Environment variables</summary>
 
 **Environment**
 
@@ -673,11 +523,14 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 |---|---|
 | `OPTIQ_DEVICES` | use at most this many GPUs |
 | `OPTIQ_WORKERS` | worker threads per device for experts (default 4) |
-| `OPTIQ_SHARDS` | stage 8: at least this many row shards (default: one per device; more are made when the rows do not fit) |
-| `OPTIQ_AHEAD` | stage 8: members gathered on the CPU ahead of the device, per GPU (default 4; each holds the input rows of one expert, up to 1.5 GiB) |
-| `OPTIQ_GROUP_WORKERS` | stage 8: row shards of the MoE group that run at the same time on a device (default 2; 1: one shard per device and one engine call at a time; every shard gathers and uploads its own copy of a member, so the group builds slower) |
-| `OPTIQ_SEQ_SEARCH` | phase 1 line search: set, the probes are evaluated one at a time (the older path, for comparison) instead of in groups over one pass of A |
-| `OPTIQ_PROGRESS` | progress and ETA lines every 5 s (default on; 0: off) |
+| `OPTIQ_SHARDS` | MoE group: minimum row shards (default at least devices × `OPTIQ_GROUP_WORKERS`; more when rows do not fit) |
+| `OPTIQ_AHEAD` | MoE group: members gathered on the CPU ahead of each shard (default 4; each holds one member's input rows, subject to the host memory gate) |
+| `OPTIQ_GROUP_WORKERS` | MoE group: row shards of the MoE group that run at the same time on a device (default 2; 1: one shard per device and one engine call at a time; every shard gathers and uploads its own copy of a member, so the group builds slower) |
+| `OPTIQ_J_STALL` | phase 1 stops when the count of broken rows has not reached a new minimum in this many iterations in a row (default 4, 0 never) |
+| `OPTIQ_J_EXACT` | the grid I-quants: every unit takes the candidate with the lowest exact bound of J over the real tokens among the three best of the model (a second pass over A per batch) instead of the best of the model |
+| `OPTIQ_SEQ_SEARCH` | phase 1 line search: evaluate probes individually instead of sharing a pass over A within each packet |
+| `OPTIQ_PROGRESS` | progress and ETA lines every 5 s (default on; 0: off). The MoE group shows the percent of each of its four phases (reference, starts, two search sweeps); a visit is one member over one output-row shard, not a neuron |
+| `OPTIQ_COLOR` | log colors in the logo palette: by default only on a terminal (`NO_COLOR` or `TERM=dumb` turn them off); `always`/`1` forces them, `never`/`0` disables them |
 | `OPTIQ_SHRINK` | `always` shrinks $`G`$ of every slice, `never` (any other value) never does; default: only when $`T < n`$ |
 
 **Memory and transfers**
@@ -712,27 +565,32 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | variable | effect |
 |---|---|
 | `OPTIQ_ROWS` | debug: only the first rows of non-expert tensors |
-| `OPTIQ_J_ALLROWS` | stage 8: set, phase 1 searches every broken row of a member (the earlier path) instead of the rows with a violating token in the slice of the member |
+| `OPTIQ_J_ALLROWS` | MoE group: set, phase 1 searches every broken row of a member (the earlier path) instead of the rows with a violating token in the slice of the member |
 | `OPTIQ_MAXMOVES` | cap on moves per row in one descent pass |
 | `OPTIQ_VERBOSE` | per-slice and per-pass engine log |
 | `OPTIQ_CHECK` | verify the output group against the engine's $`\kappa_2`$ |
 | `OPTIQ_PROFILE` | host-side phase times (capture, worker phases) |
 | `OPTIQ_PROF` | in-kernel `clock64` split of a move: tier 1, 2, 3, apply |
 | `OPTIQ_PLAIN_KERNEL` | use the plain descent kernel instead of the register kernel |
+| `OPTIQ_PLAIN_MODE` | plain descent kernel: 0 keeps g, e and the block sums in shared memory, 1 g and e, 2 g only; by default the first that fits the shared memory of the device (all three give the same rows) |
 
 Residency of the activations, the batch of output rows and the shard layout follow from the free GPU memory at the time of the
 call; the log says which (`resident` or `double-buffered`, rows of D, input scans per evaluation, `pinned` or `cannot pin`).
 The progress lines name the stage and the phase (capture, CPU moments, kappa2 search); the ETA of a run is `learning` until the
 first layer has been timed, and then adds up the measured times of the stages.
 
-The tests of the storage and the engine are built on request (the CUDA ones need a GPU):
+</details>
 
+Regression tests are built on request. CUDA tests need a visible GPU; CPU-only builds omit them:
+
+```bash
+cmake -S . -B build -DLLAMA_OPTIQ_TESTS=ON
+cmake --build build -j --target optiq-tests
+ctest --test-dir build -R '^optiq-' --output-on-failure
 ```
-cmake --build build -j --target optiq-storage-test optiq-copy-test optiq-capture-test optiq-engine-test
-build/bin/optiq-storage-test; build/bin/optiq-storage-test disk; build/bin/optiq-storage-test pool
-build/bin/optiq-storage-test pressure; build/bin/optiq-storage-test stress
-build/bin/optiq-copy-test; build/bin/optiq-capture-test; build/bin/optiq-engine-test
-```
+
+Tests cover decoded formats, CPU-reference energies and tails, vanilla J bounds, masked ray pull, MoE/BOS handling,
+reference compression, HC scatter, capture layouts, transfers, storage and failure cleanup. They do not establish model quality.
 
 A layer can be taken up again from rows already written: `--ol-from N --ol-load-rows rows` installs the rows of layers 0..N-1
 (all searched tensors must be there, the same model, recipe, sample and seed) and recomputes the carried stream through them; the recipe
@@ -746,16 +604,16 @@ The types of the tensors come from a **recipe**, a YAML file. The recipe of a st
 where the file is a path or `hf://<owner>/<repo>/<file>.gguf` (the header only is fetched, by range requests; `HF_TOKEN` for a
 private repository), and OptiQ then quantizes with exactly its types:
 
-```
+```bash
 # 1. the recipe the vanilla rules give (a dry run); edit it if you like
 llama-quantize --dry-run --recipe-out recipe.yaml [options] model-bf16.gguf Q4_K_M
-# 2. OptiQ searches the tensors of the recipe that are marked method: optiq (K types and q4_0 ... q8_0)
+# 2. OptiQ searches staged tensors marked method: optiq (supported K, legacy and IQ types)
 optiq-layer -m model-bf16.gguf -f pansophia.txt -c 512 -ngl 99 --ol-model model-bf16.gguf --ol-recipe recipe.yaml
 # 3. the GGUF: the rows of OptiQ where there are any, the vanilla quantization elsewhere (same options as in 1)
 llama-quantize --optiq-dir rows [options] model-bf16.gguf model-Q4_K_M.gguf Q4_K_M
 ```
 
-```
+```yaml
 version: 1
 default_type: q4_K
 tensors:                      # first match is by exact name
@@ -765,11 +623,11 @@ tensors:                      # first match is by exact name
   - {name: output_norm.weight, type: f32, method: keep}
 ```
 
-`method` is `optiq` (the OptiQ search), `plain` (ggml), `keep`, or `rows` (`optiq-layer` only: the rows of the tensor are taken as they are from `--ol-load-rows`, `<tensor>.q`, and its stages are not run, for a layer that is already searched); without it a K type or q4_0 ... q8_0 is `optiq`, any other
+`method` is `optiq` (the OptiQ search), `plain` (ggml), `keep`, or `rows` (`optiq-layer` only: the rows of the tensor are taken as they are from `--ol-load-rows`, `<tensor>.q`, and its stages are not run, for a layer that is already searched); without it a supported K, legacy or IQ type on a layer matrix is `optiq`, any other
 type `plain`. `llama-quantize --recipe recipe.yaml` reads the same file as per-tensor type overrides (`--tensor-type` on the
 command line wins), and `--recipe-out` writes it, also from a real run. `optiq-layer` writes the recipe of what it
 quantized to `rows/optiq.yaml`, which `llama-quantize --optiq-dir` takes as authoritative for those tensors. A tensor that
-OptiQ does not search (the embeddings, the output head, the routers, the MTP block) is quantized by the vanilla path.
+Unsearched tensors (embeddings, the output head, unstaged tensors and the MTP block) follow the recipe's stock or keep policy.
 The size of the file equals that of the vanilla quantization with the same recipe.
 
 **Name and metadata of the export.** The name of the file ends with its format, which is where the Hugging Face parser
@@ -801,7 +659,7 @@ with zero channels, which only this build reads (`llama-quantize` warns). The po
 **Evaluating the result.** The `.q` files can be put into the loaded model by `llama-perplexity`, so perplexity and KL
 divergence of the quantized layers are measured without assembling a GGUF:
 
-```
+```bash
 OPTIQ_SWAP_DIR=rows OPTIQ_SWAP_TYPE=q4_K llama-perplexity -m model-bf16.gguf -f pansophia-heldout.txt -c 512 -ngl 99 \
     --chunks 200 --kl-divergence-base base.kld --kl-divergence
 ```
@@ -812,7 +670,7 @@ evaluated layer range by layer range.
 
 **The stock llama.cpp pipeline:**
 
-```
+```bash
 python convert_hf_to_gguf.py /path/to/hf-model --outtype bf16 --outfile model-bf16.gguf
 llama-imatrix -m model-bf16.gguf -f calib.txt -c 1024 -ngl 99 --no-ppl -o imatrix.gguf
 llama-quantize --dry-run --imatrix imatrix.gguf --tensor-type-file recipe.txt model-bf16.gguf out.gguf IQ3_XXS
@@ -827,52 +685,31 @@ llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --ch
 | path | contents |
 |---|---|
 | `ggml/`, `src/`, `common/`, `vendor/`, … | trimmed llama.cpp: ggml (core, CPU, CUDA), libllama, common, vendor; the tools `quantize`, `imatrix`, `perplexity`, `gguf-split`, `llama-bench`, `mtmd` (multimodal) and `server` (`llama-server`, with its chat UI in `ui/`) |
-| `tools/optiq/stage` | `optiq-engine.cu` (the GPU search), `optiq-fmt.h` (K-quant block layouts), `optiq-stage.cpp` (per-stage driver, output groups, prefetch), `optiq-fmt-test` |
+| `tools/optiq/stage` | `optiq-engine.cu` (the GPU search), `optiq-fmt.h` / `optiq-iqgrid.h` (K, legacy and IQ block layouts), `optiq-stage.cpp` (per-stage driver, output groups, prefetch), `optiq-fmt-test` |
 | `tools/optiq/layer` | `optiq-layer`: capture, stage order, carried stream, swap into the model |
 | `tools/optiq/recipe` | `recipe-yaml.h`: the YAML recipe, read by `llama-quantize` and `optiq-layer`; `gguf-to-recipe.py`: the recipe of an already quantized GGUF |
 | `recipes` | sample recipes (the stock `Q4_K_M` of two LFM models, the exact `UD-Q4_K_XL` of LFM2.5-8B-A1B) |
-| `tools/optiq/arch` | one folder per architecture (`qwen4exp`, `qwen35`, which serves `qwen3` too, `nemotron_h`, `lfm`, `gemma4`, `inkling2`) with its stage table and graph nodes; `registry.cpp` lists them |
+| `tools/optiq/arch` | architecture stage tables, graph nodes, normalization consumers and state requirements; `registry.cpp` lists the supported GGUF names |
 | `tools/optiq/quality` | `optiq-quality`: how far a quantized model is from its reference (TV, CVaR, LDD, the chance of a whole answer); `prompts.txt`, the 150 chat prompts built into it; `plot-quality.py`, the comparison image |
-| `docs` | [optiq-quality.md](docs/optiq-quality.md) |
-| `tools/optiq/layer-sweep`, `layer-sens`, `err-dump`, `act-stats` | analysis: per-layer type selection with a carried stream, KLD sensitivity of a layer to output noise, element-wise error dumps, activation statistics |
+| `docs` | [optiq-quality.md](docs/optiq-quality.md), [architectures.md](docs/architectures.md), [engine.md](docs/engine.md), [pipeline.md](docs/pipeline.md), [performance.md](docs/performance.md), [upstream-changes.md](docs/upstream-changes.md), [verification.md](docs/verification.md) |
+| `tools/optiq/layer-sweep`, `layer-sens`, `err-dump`, `act-stats` | analysis: per-layer type selection with a carried stream (`llama-layer-sweep -m model-bf16.gguf -f text.txt -ngl 99 --gbfit 14` fits the picks to 14 GiB; `--ls-help`), KLD sensitivity of a layer to output noise, element-wise error dumps, activation statistics |
 
 `optiq-layer` cuts the graph with `QS_START` / `QS_STOP` through `src/models/optiq-cut.h`, wired into the graph builders
-of the architectures above; `layer-sweep`, `layer-sens` and `err-dump` use the cut of `qwen4exp` only. With the variables
-unset every tool runs the full graph.
+of the architectures above; `layer-sweep` and `layer-sens` take the nodes, the tensors of a layer and the width of the stream from
+`tools/optiq/arch`. `layer-sens` observes full graphs; `layer-sweep` rejects block-input and prefix-replay architectures;
+`err-dump` uses the cut of `qwen4exp` only. Normal model execution is unchanged when `QS_START` / `QS_STOP` are unset.
 
 ## Changes against upstream llama.cpp
 
-- `src/models/optiq-cut.h` and the graph builders `qwen3`, `qwen35`, `qwen35moe`, `nemotron-h`, `gemma4`: the `QS_START` /
-  `QS_STOP` layer cut. `qwen4exp.cpp` has its own cut; its PLE embedding is built only if the PLE layer is in the range.
-- `src/llama-quant.cpp`, `tools/quantize`, `include/llama.h`: `--recipe`, `--recipe-out` and `--optiq-dir` of `llama-quantize`
-  (recipe in YAML, the recipe of a dry run or a real run, the rows of OptiQ taken as they are; the shards of `--keep-split`
-  and everything else are the vanilla code). `ggml/src/gguf.cpp` gets `gguf_set_tensor_ne0` and `llama-model-loader.cpp` accepts rows padded to whole blocks.
-- `tools/imatrix/imatrix.cpp`: the sums of $`x^2`$ and $`x`$ per expert and channel are taken on the device that holds the input of the matmul (`IMATRIX_CPU=1`: the host path).
-- `tools/perplexity`: `OPTIQ_SWAP_DIR` and `OPTIQ_SWAP_TYPE` put rows of OptiQ into the loaded model (see *Evaluating the result*).
-- `ggml/src/ggml-cuda/common.cuh`, `gated-delta-net-mma.cu`: the bf16 hi/lo split of an fp32 value (`ggml_cuda_bf16_split`, `ggml_cuda_bf16_split2`, `ggml_cuda_bf16_join`) is shared; the gated delta net kernel uses it in place of its own copies.
-- `src/llama-context.cpp`: a graph that an eval callback stopped on purpose (`GGML_STATUS_ABORTED`) is no longer logged as an
-  error or a warning.
-- `src/llama-model.cpp`, `src/llama-model.h`: the cache slots of a looped model (`layer_of_weights`,
-  `n_layers_with_weights`) belong to the device of the layer whose weights they use; without it Flash Attention is
-  switched off and the whole model lands on the first device.
-- `src/llama-graph.cpp`: `set_input` skips inputs that the cut graph does not allocate; `build_lora_mm` and
-  `build_lora_mm_id` pad the activation with zeros when the weight is wider (rows padded to whole quantization blocks).
-- `ggml/src/ggml-backend.cpp`: `ggml_backend_tensor_set` on an unallocated tensor is a no-op instead of an assert; an
-  eval callback that returns `false` after a node was computed aborts the rest of the graph with
-  `GGML_STATUS_ABORTED` (upstream only skips the remaining nodes of the split).
+The changes include graph layer cuts, quantization recipe and row support, and changes to imatrix and perplexity.
+They also relax checks for the analysis tools and are not meant for upstream.
 
-These relax checks for the analysis tools and are not meant for upstream.
+Details: [docs/upstream-changes.md](docs/upstream-changes.md).
 
 ## Verification
 
-- Layouts of all five K-types against ggml (`optiq-fmt-test`): byte-exact unpack and repack, rebuilt weights equal to ggml's dequantization.
-- Output group against the engine (`OPTIQ_CHECK=1`): relative difference of $`\kappa_2`$ about $`10^{-14}`$.
-- Batched decode (`--ol-par 4`) against one sequence per decode: $`\kappa_2`$ of layer 1 equal to about $`10^{-3}`$.
-- Every architecture runs through the layer driver end to end on a real model, all stages in graph order, and the rows
-  load back into `llama-perplexity` through `OPTIQ_SWAP_DIR`: Qwen3 0.6B (layer 0), Qwen3.8 (layer 0), Qwen3.5-4B and 9B (layers 0-3),
-  Qwen3.5-35B-A3B (0-3), Nemotron 3 Nano 4B with padded rows (0-5), Nemotron 3.5 Lightning 30B-A3B (0-4), Gemma 4 E2B with
-  shared KV (13-17), Gemma 4 26B-A4B (0-2) and Inkling 2 Mini, a looped model (5-8). The LFM models were run whole,
-  all layers, with the export.
-- `optiq-quality`: bf16 against its own reference is the floor of the measurement (TV 0.009 %, LDD 0.009 x, no flipped token); no token changed at any of the 8448 positions with LDD below 1 (Qwen3-0.6B, bf16 and Q8_0 to IQ2_M); the reference made of the states and the output matrix gives the same TV as the logits it replaces (5.2131 % for Q4_K_M both ways); the answer of the reference ends at its end token, and every prompt weighs one.
+Checks cover quantization layouts, output groups, batched decode, historical real-model runs, and `optiq-quality`.
+
+Details: [docs/verification.md](docs/verification.md).
 
 Upstream llama.cpp is MIT licensed (`LICENSE`); the OptiQ code follows it.
