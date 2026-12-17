@@ -9,10 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include "optiq-log.h"
 
 inline std::string optiq_duration(double seconds) {
     if (!(seconds >= 0) || !std::isfinite(seconds)) return "learning";
@@ -31,6 +33,7 @@ class optiq_progress {
     int64_t total;
     double expected;
     bool enabled;
+    std::function<std::string()> details;
     clock::time_point started = clock::now();
     std::atomic<int64_t> done{0};
     std::mutex mutex;
@@ -40,21 +43,39 @@ class optiq_progress {
     void print(bool final = false) const {
         const double elapsed = std::chrono::duration<double>(clock::now() - started).count();
         const auto n = done.load();
+        std::string body;
+        char value[96];
         if (total > 0) {
-            const double eta = n > 0 ? elapsed * double(std::max<int64_t>(0, total - n)) / double(n) : -1;
-            std::fprintf(stderr, "progress [%s] %lld/%lld %s %.1f%% elapsed %s ETA~ %s%s\n",
-                         label.c_str(), (long long) n, (long long) total, unit.c_str(), 100.0 * double(n) / double(total),
-                         optiq_duration(elapsed).c_str(), optiq_duration(eta).c_str(), final ? " done" : "");
+            const double fraction = std::max(0.0, std::min(1.0, double(n) / double(total)));
+            const int filled = int(fraction * 16);
+            const std::string bar = "[" + std::string(filled, '=') + std::string(16 - filled, '.') + "]";
+            std::snprintf(value, sizeof(value), "%5.1f%%", 100.0 * fraction);
+            body = optiq_log::paint(bar, final ? optiq_log::tone::complete : optiq_log::tone::progress) + " " +
+                   optiq_log::paint(value, optiq_log::tone::complete);
+            if (!unit.empty()) {
+                body += " | " + std::to_string(n) + "/" + std::to_string(total) + " " + unit;
+            }
+            if (details) body += " | " + details();
+            body += " | elapsed " + optiq_duration(elapsed);
+            // Mixed MoE build/search work has no meaningful uniform cost per
+            // visit. Empty units suppress its aggregate count and linear ETA.
+            if (!unit.empty()) {
+                const double eta = n > 0 ? elapsed * double(std::max<int64_t>(0, total - n)) / double(n) : -1;
+                body += " | ETA " + (n > 0 || final ? optiq_duration(eta) : "pending");
+            }
         } else {
-            const std::string eta = final ? "0m00s" : expected > elapsed ? optiq_duration(expected - elapsed) : "learning";
-            std::fprintf(stderr, "progress [%s] step %lld elapsed %s ETA~ %s%s\n", label.c_str(),
-                         (long long) n, optiq_duration(elapsed).c_str(), eta.c_str(), final ? " done" : "");
+            body = final ? "done" : details ? details() : "step " + std::to_string(n);
+            body += " | elapsed " + optiq_duration(elapsed);
+            if (!final && expected > elapsed) body += " | ETA " + optiq_duration(expected - elapsed);
         }
+        if (final && total > 0) body += " | done";
+        optiq_log::write(stderr, label, final ? optiq_log::tone::complete : optiq_log::tone::label, "%s", body.c_str());
     }
 public:
-    explicit optiq_progress(std::string name, int64_t count = 0, bool active = true, std::string units = "items", double estimate = 0)
+    explicit optiq_progress(std::string name, int64_t count = 0, bool active = true, std::string units = "items", double estimate = 0,
+                            std::function<std::string()> description = {})
         : label(std::move(name)), unit(std::move(units)), total(count), expected(estimate),
-          enabled(active && !(std::getenv("OPTIQ_PROGRESS") && !std::strcmp(std::getenv("OPTIQ_PROGRESS"), "0"))) {
+          enabled(active && !(std::getenv("OPTIQ_PROGRESS") && !std::strcmp(std::getenv("OPTIQ_PROGRESS"), "0"))), details(std::move(description)) {
         if (!enabled) return;
         print();
         reporter = std::thread([this] {
