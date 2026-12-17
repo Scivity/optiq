@@ -1,9 +1,10 @@
 // layer sensitivity by noise injection: how much KL divergence at the logits one unit of relative error at the
-// output of layer l costs, w_l in KLD(l, eps) ~ w_l * eps^2
+// output of layer l costs, w_l in KLD(l, eps) ~ w_l * eps^2. Every architecture of tools/optiq/arch: the node of the
+// layer output is the one the architecture names (out_node), the layers are those of the model
 //
 // usage: llama-layer-sens -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --qs-chunks 8 --qs-eps 0.02,0.05,0.1 --qs-out sens
 //
-// the full model runs; the eval callback adds gaussian noise to the l_last node of one layer, per token and per hc
+// the full model runs; the eval callback adds gaussian noise to the output node of one layer, per token and per hc
 // stream with the std of eps times the rms of that vector, the first token of a chunk included
 // the rows go to <out>.csv: layer, eps, kld, kld_se, top1
 #include "arg.h"
@@ -11,6 +12,7 @@
 #include "imatrix-loader.h"
 #include "log.h"
 #include "llama.h"
+#include "../arch/arch.h"
 #include "llama-model.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -123,6 +125,7 @@ struct state {
 
     std::vector<std::vector<llama_token>> chunks;
     std::set<int> cap;
+    std::string out_node;           // the node of the layer output: <out_node>-<layer>
     int noise_layer = -1;
     double noise_eps = 0.0;
     uint64_t noise_calls = 0;
@@ -141,7 +144,7 @@ static bool cb_eval(ggml_tensor * t, bool ask, void * ud) {
     }
     char * end = nullptr;
     const long il = strtol(dash + 1, &end, 10);
-    if (*end != '\0' || dash - t->name != 6 || strncmp(t->name, "l_last", 6) != 0 || il != S.noise_layer) {
+    if (*end != '\0' || (size_t) (dash - t->name) != S.out_node.size() || strncmp(t->name, S.out_node.c_str(), S.out_node.size()) != 0 || il != S.noise_layer) {
         return false;
     }
     if (ask) {
@@ -327,7 +330,7 @@ int main(int argc, char ** argv) {
     int n_chunks_arg = 8;
     std::vector<double> eps = {0.02, 0.05, 0.1};
     std::string out = "sens";
-    int l_from = 0, l_to = 39, nthread = 0;
+    int l_from = 0, l_to = -1, nthread = 0;                 // l_to < 0: the last layer of the model
     std::vector<char *> args;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -371,9 +374,6 @@ int main(int argc, char ** argv) {
     state S;
     S.n_ctx   = params.n_ctx;
     S.nthread = nthread > 0 ? nthread : (int) std::max(1u, std::thread::hardware_concurrency());
-    for (int l = l_from; l <= l_to; ++l) {
-        S.cap.insert(l);
-    }
     params.cb_eval = cb_eval;
     params.cb_eval_user_data = &S;
     params.warmup = false;
@@ -385,6 +385,21 @@ int main(int argc, char ** argv) {
     if (!model || !S.ctx) {
         LOG_ERR("failed to init\n");
         return 1;
+    }
+    char arch_name[64] = { 0 };
+    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
+    const optiq_arch * arch = optiq_arch_find(arch_name);
+    if (!arch) {
+        LOG_ERR("the architecture '%s' is not known to OptiQ (tools/optiq/arch)\n", arch_name);
+        return 1;
+    }
+    S.out_node = arch->out_node;
+    const int n_layer = (int) llama_model_n_layer(model);
+    if (l_to < 0 || l_to >= n_layer) {
+        l_to = n_layer - 1;
+    }
+    for (int l = l_from; l <= l_to; ++l) {
+        S.cap.insert(l);
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
     S.n_vocab = llama_vocab_n_tokens(vocab);

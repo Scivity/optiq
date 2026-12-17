@@ -3,7 +3,7 @@
 // usage: llama-err-dump -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --ed-imat imatrix.gguf --ed-chunks 4 \
 //            --ed-spec 3:ffn_down_exps:iq3_xxs --ed-spec 4:attn_qkv_gate:iq3_xxs --ed-out ed
 //
-// needs the QS_START / QS_STOP patch of llama-layer-sweep; the stream entering the layer is the bf16 one
+// Uses qwen4exp's QS_START / QS_STOP graph cut; the stream entering the layer is the bf16 one.
 // for every spec, the layer runs on the same input in bf16 and with the one tensor quantized (imatrix), and for
 // each node below the reference and the difference are written as float32: <out>.L<l>.<tensor>.<type>.<node>.{ref,err}
 //   l_last         residual after the layer  [n_embd, hc, tokens]

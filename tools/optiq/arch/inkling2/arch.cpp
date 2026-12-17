@@ -12,8 +12,10 @@ static const optiq_arch optiq_arch_inkling2 = {
         // projections that make the dynamic taps of the K and V convolutions (full-attention layers)
         { { "attn_q", "attn_k", "attn_v", "attn_rel", "attn_sink_proj", "attn_gate", "attn_k_conv_proj", "attn_v_conv_proj" } },
         { { "attn_output" } },
+        { { "ffn_gate_inp" } },
         { { "ffn_gate_up_exps" } },
         { { "ffn_down_exps" }, true },
     },
-    true,
+    true, {}, "", {}, false, {}, {}, {},
+    { "attn_res_query", "ffn_res_query", "attn_q_clip", "attn_rel_bias", "attn_rel_clip", "attn_k_conv", "attn_v_conv", "attn_post_conv", "ffn_post_conv" },
 };

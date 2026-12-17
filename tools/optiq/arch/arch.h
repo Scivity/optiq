@@ -20,16 +20,48 @@ struct optiq_stage {
     bool group = false;
 };
 
+// Direct normalization consumers of a projection's output. Convolutions, gates,
+// residual sums and norms of an input are different consumers and do not qualify.
+enum class optiq_norm_layout { query, query_gate, key, value, qkv_qk, qkv_all, channels, headwise };
+struct optiq_norm_projection {
+    std::string projection;              // tensor basename without layer or .weight
+    std::string norm;                    // optional RMSNorm weight basename; empty means unweighted RMSNorm
+    optiq_norm_layout layout;
+    float epsilon = -1;                 // <0: model RMS epsilon; otherwise the consumer uses its own value
+};
+
+struct optiq_direct_input {
+    std::string weight, node;            // explicitly exposed pre-operation input, no layer prefix
+    int group_axis = 0;                 // 1: [n, group, token] -> independent one-row matrices
+};
+
 struct optiq_arch {
     std::vector<std::string> names;   // general.architecture values this entry serves
     std::string out_node;             // graph node of the stream that leaves layer L is <out_node>-<L>
     std::string inject_node;          // node that is overwritten with the carried stream when the graph starts above layer 0
-    std::string moe_weights_node;     // node whose src[1] holds the router weights of the selected experts
+    std::string moe_weights_node;     // node containing selected-expert routing weights [slots, tokens]
     std::string shexp_gate_node;      // node with the shared expert gate of every token; empty: the shared expert is not gated
     std::vector<optiq_stage> stages;
     // the state between layers is the stream plus the inputs of the layers j * attn_res_block_size (attention residuals
     // over blocks): the graph takes them in nodes optiq_blk<j>, the driver keeps those streams
     bool blocks = false;
+    // graph nodes (<name>-<L>) of the stream between the attention (or convolution) block of a layer and its feed-forward block, the first that a
+    // graph has. The distance of the carried stream from the vanilla one there is what the feed-forward block closes. Empty disables midpoint
+    // correction; attention/entry correction is independently controlled by attention_writers.
+    std::vector<std::string> mid_nodes;
+    // hyper-connections: the node <name>-<L> with the weight [hc, tokens] a block output is written into each of the hc streams with, twice per layer
+    // (after the attention block, after the feed-forward block). Requires hc_block_out (raw block output) and hc_residual (the actual additive
+    // residual base, after comb/PLE) observer nodes, twice per layer. Paired base drift is folded into raw writer units.
+    std::string hc_weight_node;
+    std::vector<optiq_norm_projection> normalized_outputs; // explicit graph semantics, independent of model family
+    bool replay_prefix = false;          // replay from embeddings; residual-only vanilla reference and layer-sweep are disabled
+    std::vector<optiq_direct_input> direct_inputs;
+    std::vector<std::string> attention_writers = {"attn_output", "ssm_out", "shortconv.out_proj"};
+    std::vector<std::string> feedforward_writers = {"ffn_down"};
+    std::vector<std::string> preserve_weights; // lookup/control tensors consumed outside matmul: retain their native representation
+    bool residual_scaled = false;        // writer output is multiplied by hparams.f_residual_scale before residual addition
+    bool ffn_at_entry = false;           // one-block layers: MoE/FFN writes directly into the layer input
 };
 
 const optiq_arch * optiq_arch_find(const std::string & name);
+const std::vector<const optiq_arch *> & optiq_arch_all();

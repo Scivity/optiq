@@ -1,10 +1,18 @@
 // layer-wise quantization sweep with a carried residual stream, llama's own quantizers
 //
-// usage: llama-layer-sweep -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --ls-imat imatrix.gguf \
-//            --ls-from 3 --ls-to 4 --ls-chunks 8 --ls-out lsweep [--ls-lambda-a 3e-5] [--ls-lambda-b 1.5e-5] [--ls-refine 2]
+// usage: llama-layer-sweep -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --gbfit 14 --ls-out sweep
 //
-// needs the QS_START / QS_STOP patch in the qwen4exp graph: only the layers from QS_START to QS_STOP are built and
-// the stream that enters the first built layer is written over the hc_init node by the eval callback
+//   --gbfit G   fit the picks to G GiB for the tensors of the layers swept: the size price (lambda) is found by itself,
+//               layer by layer, from the curves of error against size; the log says what G is in bits per weight
+//   (without --gbfit the price is given: --ls-lambda-a 3e-5 --ls-lambda-b 1.5e-5)
+//   --ls-from / --ls-to   the layers (default: all), --ls-chunks the text (8 chunks of -c tokens), --ls-imat an imatrix,
+//   --ls-refine the passes of the joint refinement (2); --ls-help prints this
+//
+// For registry architectures whose inter-layer state is a carried stream, the boundary nodes, the
+// staged tensors and the stream width come from tools/optiq/arch. Block-input and prefix-replay architectures are rejected.
+//
+// needs the QS_START / QS_STOP cut in the graph (src/models/optiq-cut.h): only the layers from QS_START to QS_STOP are built and
+// the stream that enters the first built layer is written over the inject node of the architecture by the eval callback
 //
 // three streams go through the model layer by layer:
 //   ref  bf16 all along
@@ -16,7 +24,7 @@
 //   on top of the drift the earlier layers already built up
 // every type of the ladder runs with the imatrix and without it and is scored on the whole ladder, plus the
 // option to keep the tensor in bf16; the first choice per tensor is the minimum of d^2 + lambda * MiB with one
-// lambda for the whole model (errors of independent tensors add in quadrature, a small tensor is cheap to keep
+// lambda per stream, or an adaptive per-layer price with --gbfit (errors add in quadrature; a small tensor is cheap to keep
 // precise and gets the bits by itself), d being the rms of the per token relative error per hc stream
 // a background thread quantizes the candidates ahead (tensors and layers, the weights do not depend on the stream),
 // the main thread scores them, several contexts run the chunks in parallel
@@ -28,6 +36,7 @@
 #include "imatrix-loader.h"
 #include "log.h"
 #include "llama.h"
+#include "../arch/arch.h"
 #include "llama-model.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -51,8 +60,8 @@
 #include <vector>
 
 struct opts {
-    int         from       = 3;
-    int         to         = 4;
+    int         from       = 0;
+    int         to         = -1;                 // < 0: the last layer of the model
     int         chunks     = 8;
     std::string imat;
     std::string out        = "lsweep";
@@ -61,6 +70,7 @@ struct opts {
     bool        hc         = false;
     double      lambda_a   = 3e-5;
     double      lambda_b   = 1.5e-5;
+    double      gbfit      = 0.0;                // GiB for the swept tensors; 0: the price of a byte is given (lambda_a, lambda_b)
     int         refine     = 2;
     int         nthread    = 0;
     int         workers    = 4;
@@ -143,6 +153,7 @@ using stream = std::vector<std::vector<float>>;
 struct worker {
     llama_context * ctx = nullptr;
     const std::vector<float> * inject = nullptr;
+    std::string in_node, out_node;                // the nodes of the architecture
     int  stop     = -1;
     bool cap_init = false;
     std::vector<float> out;
@@ -153,8 +164,9 @@ struct state {
     llama_model *   model  = nullptr;
     common_params * params = nullptr;
     int  n_ctx   = 512;
-    int  d       = 2048;
-    int  hc      = 4;
+    int  d       = 0;                         // the width of a stream vector
+    int  hc      = 1;                         // the stream vectors of a token (hyper-connections: several, otherwise one)
+    const optiq_arch * arch = nullptr;
     int  nthread = 1;
     int  nworker = 4;
     bool add_bos = true;
@@ -165,7 +177,7 @@ struct state {
 
 static bool cb_eval(ggml_tensor * t, bool ask, void * ud) {
     worker & w = *(worker *) ud;
-    if (!strcmp(t->name, "hc_init")) {
+    if (t->name == w.in_node) {
         if (ask) {
             return w.inject != nullptr || w.cap_init;
         }
@@ -178,7 +190,7 @@ static bool cb_eval(ggml_tensor * t, bool ask, void * ud) {
         return true;
     }
     const char * dash = strrchr(t->name, '-');
-    if (!dash || dash - t->name != 6 || strncmp(t->name, "l_last", 6) != 0) {
+    if (!dash || (size_t) (dash - t->name) != w.out_node.size() || strncmp(t->name, w.out_node.c_str(), w.out_node.size()) != 0) {
         return false;
     }
     char * end = nullptr;
@@ -206,6 +218,8 @@ static void new_ctxs(state & S, int start, int stop) {
     for (int i = 0; i < S.nworker; ++i) {
         auto w = std::make_unique<worker>();
         w->stop = stop;
+        w->in_node  = S.arch->inject_node;
+        w->out_node = S.arch->out_node;
         llama_context_params cp = common_context_params_to_llama(*S.params);
         cp.cb_eval_user_data = w.get();
         w->ctx = llama_init_from_model(S.model, cp);
@@ -428,6 +442,26 @@ static void restore(ggml_tensor * t, const orig_state & o) {
     ggml_backend_tensor_set(t, o.raw.data(), 0, o.raw.size());
 }
 
+static void usage() {
+    fprintf(stderr,
+        "llama-layer-sweep: which type every tensor of every layer should have, with the stream carried through the quantized layers\n"
+        "\n"
+        "  llama-layer-sweep -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --gbfit 14 --ls-out sweep\n"
+        "\n"
+        "  --gbfit G           fit the picks to G GiB (the tensors of the layers swept); the log says how many bits per weight that is\n"
+        "  --ls-lambda-a P     without --gbfit: the price of a MiB in the picks of stream A (3e-5), --ls-lambda-b P of stream B (1.5e-5)\n"
+        "  --ls-from N --ls-to N   the layers swept (default all)\n"
+        "  --ls-chunks N       chunks of the text, -c tokens each (8)\n"
+        "  --ls-imat FILE      imatrix to quantize with (every type also runs without it)\n"
+        "  --ls-refine N       passes of the joint refinement of the picks (2)\n"
+        "  --ls-hc             also the hyper-connection mixers (hc_*)\n"
+        "  --ls-only STR       only the tensors whose name contains STR\n"
+        "  --ls-out NAME       NAME.csv (all the curves), NAME.recipe_a/_b.txt (the types), NAME.plain_a/_b.txt\n"
+        "\n"
+        "the other options (-m, -f, -c, -ngl ...) are those of llama.cpp. The streams: ref is bf16, A is the stream with the picks of\n"
+        "the price (or of --gbfit), B the same with half the price (a bigger, more accurate file)\n");
+}
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
@@ -464,6 +498,15 @@ int main(int argc, char ** argv) {
             O.exhaustive = true;
         } else if (a == "--ls-hc") {
             O.hc = true;
+        } else if ((a == "--gbfit" || a == "--ls-gbfit") && i + 1 < argc) {
+            O.gbfit = atof(argv[++i]);
+            if (!(O.gbfit > 0)) {
+                fprintf(stderr, "--gbfit takes a size in GiB above 0\n");
+                return 1;
+            }
+        } else if (a == "--ls-help") {
+            usage();
+            return 0;
         } else {
             args.push_back(argv[i]);
         }
@@ -476,6 +519,11 @@ int main(int argc, char ** argv) {
     }
     if (params.n_ctx <= 0) {
         params.n_ctx = 512;
+    }
+    if (params.prompt.empty()) {
+        fprintf(stderr, "layer-sweep needs a text to run the model on: -f text.txt\n\n");
+        usage();
+        return 1;
     }
     params.n_batch = params.n_ubatch = params.n_ctx;
 
@@ -499,6 +547,31 @@ int main(int argc, char ** argv) {
         LOG_ERR("failed to init\n");
         return 1;
     }
+    char arch_name[64] = { 0 };
+    llama_model_meta_val_str(S.model, "general.architecture", arch_name, sizeof(arch_name));
+    S.arch = optiq_arch_find(arch_name);
+    if (!S.arch) {
+        LOG_ERR("the architecture '%s' is not known to OptiQ (tools/optiq/arch)\n", arch_name);
+        return 1;
+    }
+    if (S.arch->blocks) {
+        LOG_ERR("the architecture '%s' keeps the inputs of blocks between layers (attention residuals): the sweep carries one stream\n", arch_name);
+        return 1;
+    }
+    if (S.arch->replay_prefix) {
+        LOG_ERR("the architecture '%s' requires replay of the prefix state; layer-sweep carries only a residual stream\n", arch_name);
+        return 1;
+    }
+    {
+        const int n_layer = (int) llama_model_n_layer(S.model);
+        if (O.to < 0 || O.to >= n_layer) {
+            O.to = n_layer - 1;
+        }
+        if (O.from < 0 || O.from > O.to) {
+            LOG_ERR("--ls-from %d --ls-to %d: the model has the layers 0..%d\n", O.from, O.to, n_layer - 1);
+            return 1;
+        }
+    }
     S.d = llama_model_n_embd(S.model);
     const llama_vocab * vocab = llama_model_get_vocab(S.model);
     S.add_bos = llama_vocab_get_add_bos(vocab);
@@ -520,11 +593,54 @@ int main(int argc, char ** argv) {
         tmap[kv.first] = kv.second;
     }
 
-    std::vector<std::string> kinds = {"attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv_gate", "ssm_out",
-            "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"};
-    if (O.hc) {
-        for (const char * k : {"hc_attn_down_inject", "hc_attn_up", "hc_ffn_down_inject", "hc_ffn_up"}) {
-            kinds.push_back(k);
+    // the tensors of a layer: the weights of the stages of the architecture (a layer skips what it does not have); the
+    // hyper-connection mixers (hc_*) only with --ls-hc
+    std::vector<std::string> kinds;
+    for (const optiq_stage & st : S.arch->stages) {
+        for (const std::string & k : st.weights) {
+            if (!O.hc && k.compare(0, 3, "hc_") == 0) {
+                continue;
+            }
+            if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) {
+                kinds.push_back(k);
+            }
+        }
+    }
+    // what the sweep covers: the tensors of the layers it runs through, in bf16 (the size that --gbfit is a part of)
+    double swept_bytes = 0, swept_params = 0;
+    for (int L = O.from; L <= O.to; ++L) {
+        for (const std::string & kind : kinds) {
+            const std::string name = "blk." + std::to_string(L) + "." + kind + ".weight";
+            if (!O.only.empty() && name.find(O.only) == std::string::npos) {
+                continue;
+            }
+            auto it = tmap.find(name);
+            if (it == tmap.end() || (it->second->type != GGML_TYPE_BF16 && it->second->type != GGML_TYPE_F16 && it->second->type != GGML_TYPE_F32)) {
+                continue;
+            }
+            swept_bytes  += (double) ggml_nbytes(it->second);
+            swept_params += (double) ggml_nelements(it->second);
+        }
+    }
+    if (swept_params <= 0) {
+        LOG_ERR("no tensor to sweep in the layers %d..%d (is the model bf16, f16 or f32?)\n", O.from, O.to);
+        return 1;
+    }
+    LOG_INF("sweep covers %.2f B weights in %d layers: %.2f GiB as the model has them\n", swept_params / 1e9, O.to - O.from + 1, swept_bytes / 1073741824.0);
+    struct fit_state {
+        double target = 0, bf16_total = 0, bf16_done = 0, picked = 0, lam = 0;
+    } fit;
+    if (O.gbfit > 0) {
+        fit.target = O.gbfit * 1073741824.0;
+        fit.bf16_total = swept_bytes;
+        const double bpw = 8.0 * fit.target / swept_params;
+        LOG_INF("--gbfit %.2f GiB: %.2f bits per weight on average over the sweep (the ladder is 2.06 to 16)\n", O.gbfit, bpw);
+        if (bpw < 2.1) {
+            LOG_ERR("--gbfit %.2f GiB is below the smallest type of the ladder (IQ2_XXS, 2.06 bits per weight = %.2f GiB)\n", O.gbfit, 2.0625 * swept_params / 8.0 / 1073741824.0);
+            return 1;
+        }
+        if (fit.target >= swept_bytes) {
+            LOG_WRN("--gbfit %.2f GiB is not below the size of the tensors as they are (%.2f GiB): nothing to fit\n", O.gbfit, swept_bytes / 1073741824.0);
         }
     }
     const ggml_type ladder_all[] = {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_K,
@@ -675,6 +791,13 @@ int main(int argc, char ** argv) {
         new_ctxs(S, 0, O.from - 1);
         run_all(S, nullptr, Xref);
     }
+    // the stream vectors of a token: the stream of a chunk has n_ctx tokens of hc vectors of d floats
+    if (n == 0 || Xref[0].empty() || Xref[0].size() % ((size_t) S.n_ctx * S.d) != 0) {
+        LOG_ERR("the stream entering the first layer has %zu floats: not a whole number of vectors of %d for %d tokens\n", n ? Xref[0].size() : 0, S.d, S.n_ctx);
+        return 1;
+    }
+    S.hc = (int) (Xref[0].size() / ((size_t) S.n_ctx * S.d));
+    LOG_INF("architecture %s: %d vector(s) of %d per token in the stream, %zu kinds of tensors per layer\n", arch_name, S.hc, S.d, kinds.size());
     XA = Xref;
     XB = Xref;
 
@@ -706,7 +829,7 @@ int main(int argc, char ** argv) {
         }
         stream * in[2] = {&XA, &XB};
         stream * yb[2] = {&ybA, &ybB};
-        const double lambda[2] = {O.lambda_a, O.lambda_b};
+        double lambda[2] = {O.lambda_a, O.lambda_b};
 
         std::map<std::string, std::vector<entry>> curves;
         std::map<std::string, std::shared_ptr<tjob>> jobs;
@@ -748,6 +871,69 @@ int main(int argc, char ** argv) {
             eval_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
         }
 
+        // ---- --gbfit: the price of a MiB for this layer. The curves (error against size of every type) do not depend on it, so the
+        // price is found on them: the first layer gets its share of the target; after that one price goes from layer to layer and is
+        // moved by what the running size misses of the running target (a sensitive layer takes more at the same price and the
+        // next ones less); the last two layers take what is left of the target
+        double layer_bf16 = 0;
+        for (auto & kv : curves) {
+            layer_bf16 += (double) jobs[kv.first]->o.raw.size();
+        }
+        if (O.gbfit > 0) {
+            std::vector<std::vector<int>> ords;
+            for (auto & kv : curves) {
+                std::vector<int> o(kv.second.size());
+                for (size_t i = 0; i < o.size(); ++i) {
+                    o[i] = (int) i;
+                }
+                std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return kv.second[a].bytes < kv.second[b].bytes; });
+                ords.push_back(std::move(o));
+            }
+            auto bytes_at = [&](double lam) {          // the additive picks of stream A at the price lam, in bytes
+                double b = 0;
+                size_t k = 0;
+                for (auto & kv : curves) {
+                    const std::vector<int> & o = ords[k++];
+                    double bj = 1e30;
+                    int best = o[0];
+                    for (int pos : o) {
+                        const entry & x = kv.second[pos];
+                        const double j = x.r[0].rms * x.r[0].rms + lam * x.bytes / 1048576.0;
+                        if (j < bj) {
+                            bj = j;
+                            best = pos;
+                        }
+                    }
+                    b += kv.second[best].bytes;
+                }
+                return b;
+            };
+            auto price_for = [&](double want) {        // the lowest price at which the layer is not above `want` bytes
+                double lo = 1e-12, hi = 1e4;
+                for (int i = 0; i < 80; ++i) {
+                    const double mid = std::sqrt(lo * hi);
+                    (bytes_at(mid) > want ? lo : hi) = mid;
+                }
+                return hi;
+            };
+            double lam;
+            if (fit.lam <= 0 || O.to - L < 2) {
+                const double want = std::max(0.0, fit.target - fit.picked) * layer_bf16 / std::max(1.0, fit.bf16_total - fit.bf16_done);
+                lam = price_for(want);
+            } else {
+                const double running = fit.target * fit.bf16_done / fit.bf16_total;
+                const double over = std::log(std::max(fit.picked, 1.0) / std::max(running, 1.0));
+                const double slope = std::max(0.05, std::min(5.0, std::log(bytes_at(fit.lam / 1.4) / std::max(bytes_at(fit.lam * 1.4), 1.0)) / std::log(1.96)));
+                lam = fit.lam * std::exp(std::max(-1.0, std::min(1.0, 0.5 * over / slope)));
+            }
+            lambda[0] = lam;
+            lambda[1] = lam * O.lambda_b / O.lambda_a;
+            LOG_INF("fit: layer %d at the price %.3g per MiB: %.1f MiB (its share of the target %.1f MiB; running %.2f of %.2f GiB)%s\n", L, lam,
+                    bytes_at(lam) / 1048576.0, fit.target * layer_bf16 / fit.bf16_total / 1048576.0, (fit.picked + bytes_at(lam)) / 1073741824.0,
+                    fit.target * (fit.bf16_done + layer_bf16) / fit.bf16_total / 1073741824.0,
+                    lam >= 9e3 ? "  [the smallest types: the target is below what the ladder can do]" : "");
+        }
+
         // ---- first picks from the additive model, then a joint refinement on the real layer error
         struct tsel {
             std::string kind;
@@ -758,9 +944,8 @@ int main(int argc, char ** argv) {
         };
         std::vector<tsel> sel[2];
         stream Xout[2];
-        for (auto & kv : curves) {
-            tot_bf16 += (double) jobs[kv.first]->o.raw.size();
-        }
+        double layer_a_bytes = 0;
+        tot_bf16 += layer_bf16;
         for (int si = 0; si < 2; ++si) {
             for (auto & kv : curves) {
                 tsel ts;
@@ -878,12 +1063,18 @@ int main(int argc, char ** argv) {
             fflush(fr[si]);
             fflush(fp[si]);
             tot[si] += bytes;
+            if (si == 0) {
+                layer_a_bytes = bytes;
+            }
             const dres drift = rel_error(S, out, Xref_out);
             printf("layer %d stream %c: %.1f MiB, combined local error %.4f (additive picks %.4f at %.1f MiB), drift vs ref %.4f, refinement %d moves in %d trials, J %.5f -> %.5f\n",
                     L, si == 0 ? 'A' : 'B', bytes / 1048576.0, dc.rms, d0, mib0, drift.rms, n_moves, n_trials, J0, Jcur);
             fflush(stdout);
             Xout[si] = std::move(out);
         }
+        fit.picked    += layer_a_bytes;
+        fit.bf16_done += layer_bf16;
+        fit.lam        = lambda[0];
         XA = std::move(Xout[0]);
         XB = std::move(Xout[1]);
         Xref = std::move(Xref_out);
@@ -899,6 +1090,10 @@ int main(int argc, char ** argv) {
     }
     printf("\ntensors covered: bf16 %.1f MiB, stream A %.1f MiB (x%.3f), stream B %.1f MiB (x%.3f)\n", tot_bf16 / 1048576.0,
             tot[0] / 1048576.0, tot[0] / (tot_bf16 + 1e-30), tot[1] / 1048576.0, tot[1] / (tot_bf16 + 1e-30));
+    if (O.gbfit > 0) {
+        printf("gbfit %.2f GiB: stream A %.2f GiB (%+.2f %%), stream B %.2f GiB; %.2f bits per weight on stream A\n", O.gbfit, tot[0] / 1073741824.0,
+                100.0 * (tot[0] / fit.target - 1.0), tot[1] / 1073741824.0, 8.0 * tot[0] / swept_params);
+    }
     printf("wrote %s.csv, .recipe_a/.recipe_b (tensor-type file lines), .plain_a/.plain_b (tensors to quantize without the imatrix)\n", O.out.c_str());
     llama_backend_free();
     return 0;
