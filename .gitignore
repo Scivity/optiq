@@ -2,3 +2,11 @@ build/
 *.q
 *.o
 __pycache__/
+dmsr/
+exps/
+recipes/*
+!recipes/README.md
+!recipes/LFM2.5-350M-Base-Q4_K_M.yaml
+!recipes/LFM2.5-8B-A1B-UD-Q4_K_XL.yaml
+!recipes/LFM3-1.7B-Q4_K_M.yaml
+.vscode/
