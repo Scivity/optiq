@@ -1,4 +1,4 @@
-// OptiQ for one stage of one layer: quantize the weights of the stage to q4_K with optiq-engine against the inputs
+// OptiQ for one architecture stage: search K, legacy or IQ formats against the inputs
 // dumped over the sample set (with the earlier stages already swapped in); optiq-layer calls it for every stage
 //
 //   optiq-stage --model shard1.gguf [--model shard2.gguf ...] --layer <L> --dump <dir/ad.> --out <dir> --stage <k> [--qtype q4_K]
@@ -17,6 +17,8 @@
 #include "optiq-fmt.h"
 #include "optiq-stage.h"
 #include "optiq-progress.h"
+#include "optiq-residual.h"
+#include "optiq-reference.h"
 
 #include <algorithm>
 #include <array>
@@ -50,6 +52,7 @@ struct wtensor {
 };
 
 std::vector<std::string> g_models;
+int g_seq_len = 0;
 
 static const optiq_arch * g_arch = nullptr;     // the architecture of the model: its stages and graph nodes
 
@@ -104,6 +107,13 @@ static int oq_type_of(int ggml_type) {
         case GGML_TYPE_Q5_0: return OQ_Q5_0;
         case GGML_TYPE_Q5_1: return OQ_Q5_1;
         case GGML_TYPE_Q8_0: return OQ_Q8_0;
+        case GGML_TYPE_IQ4_NL: return OQ_IQ4_NL;
+        case GGML_TYPE_IQ4_XS: return OQ_IQ4_XS;
+        case GGML_TYPE_IQ2_XXS: return OQ_IQ2_XXS;
+        case GGML_TYPE_IQ2_XS:  return OQ_IQ2_XS;
+        case GGML_TYPE_IQ2_S:   return OQ_IQ2_S;
+        case GGML_TYPE_IQ3_XXS: return OQ_IQ3_XXS;
+        case GGML_TYPE_IQ3_S:   return OQ_IQ3_S;
         default:             return OQ_Q4_K;
     }
 }
@@ -152,7 +162,7 @@ static bool load_weight(const std::string & name, wtensor & w) {
         const int64_t id = gguf_find_tensor(g, name.c_str());
         if (id < 0) { gguf_free(g); ggml_free(ctx); continue; }
         ggml_tensor * t = ggml_get_tensor(ctx, name.c_str());
-        w.name = name; w.ne0 = t->ne[0]; w.ne1 = t->ne[1]; w.ne2 = t->ne[2];
+        w.name = name; w.ne0 = t->ne[0]; w.ne1 = t->ne[1]; w.ne2 = t->ne[2] * t->ne[3];
         const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, id);
         const size_t ne = (size_t) ggml_nelements(t);
         std::vector<uint8_t> raw(ggml_nbytes(t));
@@ -185,6 +195,25 @@ static bool load_weight(const std::string & name, wtensor & w) {
 // the inputs of a weight with padded rows get the same zero channels (once: dumps shared by several weights are padded together)
 static void pad_dump(optiq_dump & d, int64_t n) {
     if (d.C >= n) return;
+    if (!d.delta.empty()) {
+        const size_t values = d.values();
+        if (d.delta.size() == values) {
+            const int64_t rows = (int64_t) values / d.C;
+            optiq_buffer<uint16_t> padded((size_t) rows * n, (uint16_t) 0);
+            const auto & delta = d.delta;
+            for (int64_t r = 0; r < rows; ++r) memcpy(padded.data() + r * n, delta.data() + r * d.C, (size_t) d.C * 2);
+            d.delta = std::move(padded);
+        } else d.delta.clear();
+    }
+    if (d.half && d.delta_only) { d.C = n; return; }
+    if (d.half) {                                         // a dump of the vanilla reference: the rows in bf16 (a zero is a zero in both)
+        const int64_t rows = (int64_t) d.Xh.size() / d.C;
+        optiq_buffer<uint16_t> padded((size_t) rows * n, (uint16_t) 0);
+        for (int64_t r = 0; r < rows; ++r) memcpy(padded.data() + r * n, d.Xh.data() + r * d.C, (size_t) d.C * 2);
+        d.Xh = std::move(padded);
+        d.C = n;
+        return;
+    }
     const int64_t rows = (int64_t) d.X.size() / d.C;
     optiq_buffer<float> padded((size_t) rows * n, 0.0f);
     for (int64_t r = 0; r < rows; ++r) memcpy(padded.data() + r * n, d.X.data() + r * d.C, (size_t) d.C * 4);
@@ -256,7 +285,7 @@ static bool load_dump(const std::string & pfx, dumpf & d) {
         std::vector<int32_t> raw(ib / 4);
         if (!read_par(pfx + ".ids", 0, raw.data(), ib)) return false;
         const int64_t per = (int64_t) raw.size() / (int64_t) ish.size();
-        const int64_t stride = (per - d.nu) / (nt - 1);
+        const int64_t stride = nt > 1 ? (per - d.nu) / (nt - 1) : d.nu;
         d.ids.resize(ish.size() * nt * d.nu);
         par_for((int64_t) ish.size(), [&](int64_t b0, int64_t b1) {
             for (int64_t bch = b0; bch < b1; ++bch)
@@ -264,6 +293,8 @@ static bool load_dump(const std::string & pfx, dumpf & d) {
                     for (int64_t k = 0; k < d.nu; ++k) d.ids[(bch * nt + t) * d.nu + k] = raw[bch * per + t * stride + k];
         });
     }
+    std::ifstream meta(pfx + ".layout");
+    if (meta) meta >> d.token_stride >> d.slot_routing >> d.weight_rows >> d.weight_groups >> d.sequence_length;
     return true;
 }
 
@@ -287,6 +318,198 @@ static std::shared_ptr<dumpf> get_dump(optiq_dumps & D, const std::string & name
     return d;
 }
 
+// The vanilla reference of the stage being run (optiq_run_stage sets it, null without): the dumps of the same nodes taken on the bf16 model
+// from the stream it would have without the quantization of the layers before this one, in bf16
+static const optiq_dumps * g_ref = nullptr;
+
+static inline float bf16_to_float(uint16_t h) {
+    const uint32_t u = (uint32_t) h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// any dump of the reference by name (the router weights and the gate of the shared expert are small and stay in float)
+static std::shared_ptr<optiq_dump> ref_find(const std::string & name) {
+    if (!g_ref) return nullptr;
+    const auto it = g_ref->mem.find(name);
+    return it == g_ref->mem.end() ? nullptr : it->second;
+}
+
+// the dump of a node of the reference in bf16 (padded to `width` like the dump it is paired with), null when the reference has none
+static std::shared_ptr<optiq_dump> ref_dump(const std::string & name, int64_t width) {
+    auto d = ref_find(name);
+    if (!d || !d->half) return nullptr;
+    if (width > 0) pad_dump(*d, width);
+    return d;
+}
+
+static inline uint16_t float_to_bf16(float f) {                    // round to nearest even
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x40u);       // nan stays a nan
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+
+// A minus the input of the same tensor on the vanilla stream, row for row, in bf16: the difference is small against the activations, and the
+// engine reads it in tiles and widens it on the device (null: no reference for it, the tensor is fitted as before)
+static std::shared_ptr<const optiq_buffer<uint16_t>> make_delta(const optiq_dump & dq, const std::string & name) {
+    const auto dv = ref_dump(name, dq.C);
+    if (!dv) return nullptr;
+    if (dv->C != dq.C || dv->values() != dq.X.size()) {
+        fprintf(stderr, "%s: the vanilla reference has %zu values of width %lld, the dump %zu of width %lld: the tensor is fitted without the pull\n",
+                name.c_str(), dv->values(), (long long) dv->C, dq.X.size(), (long long) dq.C);
+        return nullptr;
+    }
+    if (dv->delta.size() != dq.X.size()) {
+        fprintf(stderr, "%s: no complete paired FP32 input difference: the tensor is fitted without the pull\n", name.c_str());
+        return nullptr;
+    }
+    return std::shared_ptr<const optiq_buffer<uint16_t>>(dv, &dv->delta);
+}
+
+// The distance of the carried stream from the vanilla one at the place where the tensor writes into it, [T][R] in bf16, R the output width of the
+// tensor (null: the tensor does not close a block or the distance is not known there). The tensor that closes the attention (convolution) block
+// writes where the stream entered the layer; the one that closes the feed-forward block (the dense down projection, the MoE group) where it was after
+// the attention block, which the capture took from the graph on both streams.
+// With hyper-connections the stream is hc channels sets wide and the block output y is written into every one of them with a weight w_s of its own
+// after the block it is d_s + wq_s D + (wq_s-wv_s)y. Fold both the incoming drift and the injection-weight error into S so that the energy is
+// W2 (D+S)^2 + const. W2's token weighting is not included in the search. `y` is the reference block output, before scatter.
+template<class Get>
+static std::shared_ptr<const optiq_buffer<uint16_t>> fold_streams(Get && get, int64_t C, int64_t R, int64_t T,
+    const optiq_dump * w, const optiq_dump * v = nullptr, const optiq_dump * y = nullptr) {
+    auto s = std::make_shared<optiq_buffer<uint16_t>>();
+    s->resize_uninitialized((size_t) (T * R));
+    uint16_t * o = s->data();
+    if (!w) {
+        par_for(T * R, [&](int64_t i0, int64_t i1) { for (int64_t i = i0; i < i1; ++i) o[i] = float_to_bf16(get(i / R, i % R)); }, 1 << 16);
+        return s;
+    }
+    const int64_t hc = C / R;
+    par_for(T, [&](int64_t t0, int64_t t1) {
+        for (int64_t t = t0; t < t1; ++t) {
+            const float * ws = w->X.data() + t * hc;
+            const float * vs = v->X.data() + t * hc;
+            const optiq_residual::scatter scatter(ws, vs, hc);
+            for (int64_t r = 0; r < R; ++r) {
+                o[t * R + r] = float_to_bf16(scatter.correction([&](int64_t k) { return get(t, k * R + r); }, y->X[t * R + r]));
+            }
+        }
+    }, 16);
+    return s;
+}
+
+// the weights of block k (0: attention, 1: feed-forward) of the quantized model, when the streams are hc wide
+static const optiq_dump * hc_weights(const optiq_dumps & D, int k, int64_t C, int64_t R, int64_t T) {
+    if (C % R != 0) return nullptr;
+    const auto it = D.mem.find("hc_post_w." + std::to_string(k));
+    if (it == D.mem.end() || it->second->X.size() != (size_t) (T * (C / R))) return nullptr;
+    return it->second.get();
+}
+
+static bool hc_reference(int k, int64_t C, int64_t R, int64_t T, const optiq_dump * & v, const optiq_dump * & y) {
+    if (C == R && g_arch->hc_weight_node.empty()) return true;
+    if (!g_ref) return false;
+    v = hc_weights(*g_ref, k, C, R, T);
+    const auto output = ref_find("hc_block_out." + std::to_string(k));
+    y = output.get();
+    return v && y && !y->half && y->C == R && y->X.size() == (size_t) (T * R);
+}
+
+static std::shared_ptr<const optiq_buffer<uint16_t>> drift_attn(const optiq_dumps & D, int64_t R, int64_t T);
+
+// Paired base snapshots include PLE and, for mHC, the independently evaluated
+// comb matrices. Layer-entry drift alone is not in this insertion-point frame.
+static std::shared_ptr<const optiq_buffer<uint16_t>> drift_hc(const optiq_dumps & D, int k, int64_t R, int64_t T) {
+    const std::string name = "hc_residual." + std::to_string(k);
+    const auto q = D.mem.find(name);
+    const auto v = ref_find(name);
+    if (R <= 0 || T <= 0 || q == D.mem.end() || q->second->half || !v || !v->half) return nullptr;
+    const int64_t C = q->second->C;
+    if (C < R || C % R || v->C != C || q->second->X.size() != (size_t) (T * C) || v->delta.size() != q->second->X.size()) return nullptr;
+    const optiq_dump * w = hc_weights(D, k, C, R, T), * vw = nullptr, * y = nullptr;
+    if (!w || !hc_reference(k, C, R, T, vw, y)) return nullptr;
+    const uint16_t * b = v->delta.data();
+    return fold_streams([&](int64_t t, int64_t c) { return bf16_to_float(b[t * C + c]); }, C, R, T, w, vw, y);
+}
+
+static std::shared_ptr<const optiq_buffer<uint16_t>> drift_mid(const optiq_dumps & D, int64_t R, int64_t T) {
+    if (g_arch->ffn_at_entry) return drift_attn(D, R, T);
+    if (!g_arch->hc_weight_node.empty()) return drift_hc(D, 1, R, T);
+    if (!g_ref) return nullptr;
+    const auto q = D.mem.find("stream_mid");
+    const auto v = ref_find("stream_mid");
+    if (q == D.mem.end() || q->second->half || !v || !v->half) return nullptr;
+    const int64_t C = q->second->C;
+    if (C < R || v->C != C || q->second->X.size() != (size_t) (T * C) || v->delta.size() != q->second->X.size()) return nullptr;
+    const optiq_dump * w = hc_weights(D, 1, C, R, T);
+    const optiq_dump * vw = nullptr, * y = nullptr;
+    if ((C != R && !w) || !hc_reference(1, C, R, T, vw, y)) return nullptr;
+    const uint16_t * b = v->delta.data();
+    return fold_streams([&](int64_t t, int64_t c) { return bf16_to_float(b[t * C + c]); }, C, R, T, w, vw, y);
+}
+
+// the distance the stream entered the layer with (the block output is written into the stream there)
+static std::shared_ptr<const optiq_buffer<uint16_t>> drift_attn(const optiq_dumps & D, int64_t R, int64_t T) {
+    if (!g_arch->hc_weight_node.empty()) return drift_hc(D, 0, R, T);
+    const std::shared_ptr<const optiq_dump> d = ref_find("stream_drift");
+    if (!d && g_ref) {
+        // The first layer can have zero entry drift but already changed HC weights.
+        const auto weights = D.mem.find("hc_post_w.0");
+        if (weights == D.mem.end() || T <= 0 || weights->second->X.size() % T) return nullptr;
+        const int64_t C = (int64_t) (weights->second->X.size() / T) * R;
+        const optiq_dump * w = hc_weights(D, 0, C, R, T), * vw = nullptr, * y = nullptr;
+        if (!w || !hc_reference(0, C, R, T, vw, y)) return nullptr;
+        return fold_streams([](int64_t, int64_t) { return 0.0f; }, C, R, T, w, vw, y);
+    }
+    if (!d || !d->half || d->C < R || d->Xh.size() != (size_t) (T * d->C)) return nullptr;
+    if (d->C == R) return std::shared_ptr<const optiq_buffer<uint16_t>>(d, &d->Xh);
+    const optiq_dump * w = hc_weights(D, 0, d->C, R, T);
+    const optiq_dump * vw = nullptr, * y = nullptr;
+    if (!w || !hc_reference(0, d->C, R, T, vw, y)) return nullptr;
+    const int64_t C = d->C;
+    const uint16_t * b = d->Xh.data();
+    return fold_streams([&](int64_t t, int64_t c) { return bf16_to_float(b[t * C + c]); }, C, R, T, w, vw, y);
+}
+
+// Express a residual-stream distance in the raw writer's output units. A constant
+// residual multiplier scales the complete energy by gain^2, leaving its minimizer unchanged.
+static std::shared_ptr<const optiq_buffer<uint16_t>> writer_units(std::shared_ptr<const optiq_buffer<uint16_t>> drift,
+                                                               const optiq_dumps & D, const std::string & name) {
+    const auto gain = D.writer_gain.find(name);
+    if (!drift || gain == D.writer_gain.end() || gain->second == 1) return drift;
+    if (!std::isfinite(gain->second) || gain->second == 0) return nullptr;
+    auto scaled = std::make_shared<optiq_buffer<uint16_t>>(); scaled->resize_uninitialized(drift->size());
+    uint16_t * out = scaled->data();
+    par_for((int64_t) drift->size(), [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) out[i] = float_to_bf16(bf16_to_float((*drift)[i]) / gain->second);
+    }, 1 << 16);
+    return scaled;
+}
+
+static std::shared_ptr<const optiq_buffer<uint16_t>> make_drift(const optiq_dumps & D, const std::string & name, int64_t R, int64_t T) {
+    if (!g_ref) return nullptr;
+    auto matches = [&](const std::vector<std::string> & writers) {
+        for (const auto & w : writers) {
+            const std::string suffix = "." + w + ".weight";
+            if (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) return true;
+        }
+        return false;
+    };
+    if (matches(g_arch->attention_writers)) return writer_units(drift_attn(D, R, T), D, name);
+    return matches(g_arch->feedforward_writers) ? writer_units(drift_mid(D, R, T), D, name) : nullptr;
+}
+
+// 1 on the first token of every sequence of a dump of T tokens (the rows `rows` of it when given), null without a sequence length
+static std::shared_ptr<const std::vector<uint8_t>> first_tokens(int64_t T, const std::vector<int64_t> * rows = nullptr, int sequence_length = 0) {
+    const int seq = sequence_length ? sequence_length : g_seq_len;
+    if (seq <= 0) return nullptr;
+    auto f = std::make_shared<std::vector<uint8_t>>(rows ? rows->size() : (size_t) T, 0);
+    for (size_t i = 0; i < f->size(); ++i) (*f)[i] = ((rows ? (*rows)[i] : (int64_t) i) % seq) == 0;
+    return f;
+}
+
 // where the quantized rows go: memory for the caller, files when asked
 struct sink {
     std::map<std::string, std::vector<uint8_t>> * mem = nullptr;
@@ -303,6 +526,8 @@ static void emit(sink & k, const std::string & name, std::vector<uint8_t> && q) 
 static void quantize_rows(const float * x, int64_t nrow, int64_t n, const float * imat, std::vector<uint8_t> & out, int qt) {
     const size_t rs = ggml_row_size((ggml_type) qt, n);
     out.resize(rs * nrow);
+    std::vector<float> flat;                                // the 2-bit types of ggml do not quantize without an importance of the weights: all equal then
+    if (!imat && ggml_quantize_requires_imatrix((ggml_type) qt)) { flat.assign((size_t) n, 1.0f); imat = flat.data(); }
     std::atomic<int64_t> next{0};
     std::vector<std::thread> th;
     const int64_t chunks = (nrow + 63) / 64;                 // no more threads than there are chunks of rows
@@ -359,9 +584,15 @@ static std::vector<int> devices_for(int device) {
 // the activations of a slice and their diagonal second moment; id names them to the engine (equal id: equal inputs)
 struct inputs {
     std::shared_ptr<const optiq_buffer<float>> A;
+    std::shared_ptr<const optiq_buffer<uint16_t>> Ad;   // A minus the same input on the vanilla stream, bf16 (null: no reference)
+    std::shared_ptr<const std::vector<uint8_t>> first;  // 1 on the first token of a sequence, never pulled (null: not known)
+    std::shared_ptr<const optiq_buffer<uint16_t>> S;    // the distance of the stream where the tensor writes into it, [T][R] bf16 (null: none)
     std::vector<float> m2;
     int64_t T = 0;
     uint64_t id = 0;
+    int pull_head = 0;
+    float pull_rms_eps = 0;
+    std::vector<uint8_t> pull_groups;
 };
 
 static std::atomic<uint64_t> g_share_id{0};
@@ -375,7 +606,8 @@ static std::shared_ptr<inputs> make_inputs(std::shared_ptr<const optiq_buffer<fl
     return p;
 }
 
-// the two q4_K starting points of a slice
+// Slice starts: imatrix weights from the inputs and precomputed plain rows.
+// IQ searches use only the imatrix start; other formats compare both.
 struct starts_t {
     const uint8_t * plain = nullptr;      // the plain quantization of the rows (prepared ahead)
     std::vector<uint8_t> s_mse;
@@ -413,12 +645,25 @@ static void merge_report(optiq_report & tot, const optiq_report & r) {
     tot.dmax = std::max(tot.dmax, r.dmax); tot.passes = std::max(tot.passes, r.passes); tot.j_iters += r.j_iters;
 }
 
+// The I-quants are made with the importance of the weights, and a start without it is not what they are for: the search starts from the imatrix
+// quantization only (the plain one stays for what the search does not touch)
+static bool is_iquant(int qt) {
+    switch ((ggml_type) qt) {
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: return true;
+        default: return false;
+    }
+}
+
 // one slice against its own output on one device
 static bool run_slice(const float * x, int64_t R, int n, const inputs & in, const starts_t & st, result & res, double & secs, int device, int qt) {
     const void * starts[2] = { st.s_mse.data(), st.plain };
     optiq_slice sl{};
-    sl.x = x; sl.nrow = R; sl.n = n; sl.A = in.A->data(); sl.T = in.T;
-    sl.starts = starts; sl.n_starts = 2; sl.device = device; sl.share_id = in.id; sl.type = oq_type_of(qt);
+    sl.x = x; sl.nrow = R; sl.n = n; sl.A = in.A->data(); sl.Ad = in.Ad ? in.Ad->data() : nullptr; sl.first = in.first ? in.first->data() : nullptr; sl.T = in.T;
+    sl.S = in.S ? in.S->data() : nullptr; sl.S_ld = R;
+    sl.pull_head = in.pull_head; sl.pull_rms_eps = in.pull_rms_eps;
+    sl.pull_groups = in.pull_groups.empty() ? nullptr : in.pull_groups.data();
+    sl.starts = starts; sl.n_starts = is_iquant(qt) ? 1 : 2; sl.device = device; sl.share_id = in.id; sl.type = oq_type_of(qt);
     res.blocks.resize(ggml_row_size((ggml_type) qt, n) * R);
     auto t0 = std::chrono::steady_clock::now();
     const int rc = optiq_engine_run(&sl, res.blocks.data(), &res.rep);
@@ -428,7 +673,8 @@ static bool run_slice(const float * x, int64_t R, int n, const inputs & in, cons
 
 // a big tensor: its rows are independent, every device takes a share of them
 static bool run_split(const float * x, int64_t R, int n, const inputs & in, const starts_t & st, result & res, double & secs, const std::vector<int> & devs, int qt) {
-    const int64_t nd = (int64_t) devs.size();
+    const int64_t unit = in.pull_head > 0 ? in.pull_head : 1;
+    const int64_t nd = std::min<int64_t>(devs.size(), R / unit);
     if (nd < 2 || R < 256) return run_slice(x, R, n, in, st, res, secs, devs[0], qt);
     const size_t rb = ggml_row_size((ggml_type) qt, n);
     res.blocks.resize(rb * R);
@@ -437,11 +683,15 @@ static bool run_split(const float * x, int64_t R, int n, const inputs & in, cons
     auto t0 = std::chrono::steady_clock::now();
     std::vector<std::thread> th;
     for (int64_t d = 0; d < nd; ++d) th.emplace_back([&, d]() {
-        const int64_t r0 = R * d / nd, r1 = R * (d + 1) / nd;
+        const int64_t r0 = (R / unit * d / nd) * unit, r1 = (R / unit * (d + 1) / nd) * unit;
         const void * starts[2] = { st.s_mse.data() + r0 * rb, st.plain + r0 * rb };
         optiq_slice sl{};
-        sl.x = x + (size_t) r0 * n; sl.nrow = r1 - r0; sl.n = n; sl.A = in.A->data(); sl.T = in.T;
-        sl.starts = starts; sl.n_starts = 2; sl.device = devs[d]; sl.type = oq_type_of(qt);
+        sl.x = x + (size_t) r0 * n; sl.nrow = r1 - r0; sl.n = n; sl.A = in.A->data(); sl.Ad = in.Ad ? in.Ad->data() : nullptr;
+        sl.first = in.first ? in.first->data() : nullptr; sl.T = in.T;
+        sl.S = in.S ? in.S->data() + r0 : nullptr; sl.S_ld = R;
+        sl.pull_head = in.pull_head; sl.pull_rms_eps = in.pull_rms_eps;
+        sl.pull_groups = in.pull_groups.empty() ? nullptr : in.pull_groups.data() + r0 / unit;
+        sl.starts = starts; sl.n_starts = is_iquant(qt) ? 1 : 2; sl.device = devs[d]; sl.type = oq_type_of(qt);
         try { rcs[d] = optiq_engine_run(&sl, res.blocks.data() + r0 * rb, &reps[d]); }
         catch (const std::exception & e) { fprintf(stderr, "tensor worker: %s\n", e.what()); rcs[d] = -1; }
         catch (...) { fprintf(stderr, "tensor worker failed\n"); rcs[d] = -1; }
@@ -455,10 +705,10 @@ static bool run_split(const float * x, int64_t R, int n, const inputs & in, cons
 }
 
 static void report(const std::string & name, const char * what, const optiq_report & r, int64_t rows, double secs) {
-    printf("%-34s %-10s rows %6lld  broken rows %5lld -> %5lld  mean kappa2 %.4e  max|D|/t %.3f  passes %d  J batches %d  %.1f s\n",
-           name.c_str(), what, (long long) rows, (long long) r.start_broken, (long long) r.end_broken, r.k2 / std::max<int64_t>(rows, 1),
-           r.dmax, r.passes, r.j_iters, secs);
-    fflush(stdout);
+    optiq_log::write(stdout, "tensor", optiq_log::tone::complete,
+        "%s%s%s | rows %lld | broken %lld -> %lld | kappa2 %.4e | max|D|/t %.3f | passes %d | J batches %d | %.1fs",
+        name.c_str(), *what ? " / " : "", what, (long long) rows, (long long) r.start_broken, (long long) r.end_broken,
+        r.k2 / std::max<int64_t>(rows, 1), r.dmax, r.passes, r.j_iters, secs);
 }
 
 struct item {
@@ -469,7 +719,7 @@ struct item {
     std::vector<uint8_t> all_q;
 };
 
-// stages 1 to 7: every tensor against its own output; the experts of a tensor are independent slices
+// Non-group stages score each tensor at its own output; matrix-bank members are independent slices.
 static int run_plain_stage(const std::vector<std::string> & bases, const std::string & L, const std::vector<int> & devs,
                            optiq_dumps & D, sink & out) {
     std::vector<item> items;
@@ -491,6 +741,10 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         }
         it.qt = it.pw->qt;
         it.w = std::move(it.pw->w);
+        if (it.d->weight_groups > 0) {
+            if (it.d->weight_groups * it.d->weight_rows != it.w.ne1 * it.w.ne2) throw std::runtime_error("logical matrix-bank shape mismatch: " + it.w.name);
+            it.w.ne1 = it.d->weight_rows; it.w.ne2 = it.d->weight_groups;
+        }
         pad_dump(*it.d, it.w.ne0);
         if (it.w.ne2 == 1 && getenv("OPTIQ_ROWS")) it.w.ne1 = std::min<int64_t>(it.w.ne1, atoll(getenv("OPTIQ_ROWS")));
         items.push_back(std::move(it));
@@ -502,7 +756,24 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         if (it.w.ne2 != 1) continue;
         const int n = (int) it.w.ne0;
         auto & inp = shared[it.d.get()];
-        if (!inp) inp = make_inputs(std::shared_ptr<const optiq_buffer<float>>(it.d, &it.d->X), n);
+        if (!inp) {
+            inp = make_inputs(std::shared_ptr<const optiq_buffer<float>>(it.d, &it.d->X), n);
+            inp->Ad = make_delta(*it.d, it.w.name);
+            inp->first = first_tokens(inp->T, nullptr, it.d->sequence_length);
+        }
+        // Input/Gram storage can be shared by Q/K/V, but the consumer geometry and stream pull are tensor-specific.
+        const auto geometry = D.pull.find(it.w.name);
+        const int head = geometry != D.pull.end() ? geometry->second.head : 0;
+        inp->pull_head = inp->Ad && head > 0 && it.w.ne1 % head == 0 ? head : 0;
+        inp->pull_rms_eps = geometry != D.pull.end() ? geometry->second.rms_eps : 0;
+        inp->pull_groups = inp->pull_head ? geometry->second.groups : std::vector<uint8_t>{};
+        if (inp->pull_head) {
+            const int64_t total = it.w.ne1 / head;
+            const int64_t active = inp->pull_groups.empty() ? total : std::count_if(inp->pull_groups.begin(), inp->pull_groups.begin() + total, [](uint8_t x) { return x != 0; });
+            fprintf(stderr, "%s: reference-ray pull on %lld/%lld normalized groups of width %d, epsilon %.3g\n", it.w.name.c_str(),
+                    (long long) active, (long long) total, head, inp->pull_rms_eps);
+        }
+        inp->S = inp->Ad ? make_drift(D, it.w.name, it.w.ne1, inp->T) : nullptr;
         const starts_t st = make_starts(it.w.data.data(), it.w.ne1, n, *inp, it.pw->plain.data(), it.qt);
         result res;
         double secs;
@@ -524,14 +795,21 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
             auto & er = erm[dp];
             er.resize(E);
             const int64_t ntok = (int64_t) dp->X.size() / n;
+            if (dp->nu <= 0 || dp->ids.size() != (size_t) ntok * (dp->slot_routing ? 1 : dp->nu))
+                throw std::runtime_error("expert input/routing shape mismatch");
             for (int64_t t = 0; t < ntok; ++t) {
-                for (int64_t k = 0; k < dp->nu; ++k) {
-                    const int32_t e = dp->ids[t * dp->nu + k];
+                const int64_t choices = dp->slot_routing ? 1 : dp->nu;
+                for (int64_t k = 0; k < choices; ++k) {
+                    const int32_t e = dp->ids[t * choices + k];
+                    if (e < 0 || e >= E) throw std::runtime_error("expert id outside matrix bank");
                     if (er[e].empty() || er[e].back() != t) er[e].push_back(t);
                 }
             }
         }
         for (int i : ex) items[i].all_q.resize((size_t) E * items[i].w.ne1 * ggml_row_size((ggml_type) items[i].qt, n));
+        // the pull to the vanilla input, token rows like the dump: an expert takes the rows of its tokens from it as it does from the dump
+        std::map<const dumpf *, std::shared_ptr<const optiq_buffer<uint16_t>>> edelta;
+        for (int i : ex) if (!edelta.count(items[i].d.get())) edelta[items[i].d.get()] = make_delta(*items[i].d, items[i].w.name);
         std::vector<optiq_report> tot(items.size());
         std::vector<double> esecs(items.size(), 0.0);
         // seconds the workers spend per phase, all workers added (OPTIQ_PROFILE)
@@ -554,7 +832,7 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
                 size_t need = 0;
                 {
                     std::set<const dumpf *> counted;
-                    for (int i : ex) if (counted.insert(items[i].d.get()).second) need += erm[items[i].d.get()][e].size() * (size_t) n * sizeof(float) * 2;
+                    for (int i : ex) if (counted.insert(items[i].d.get()).second) need += erm[items[i].d.get()][e].size() * (size_t) n * sizeof(float) * (edelta[items[i].d.get()] ? 5 : 4) / 2;
                 }
                 optiq_mem::gate gate(need, "expert inputs");
                 for (int i : ex) {
@@ -570,6 +848,15 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
                         for (int64_t t : rows) A->insert(A->end(), it.d->X.begin() + t * n, it.d->X.begin() + (t + 1) * n);
                         const auto tg1 = std::chrono::steady_clock::now();
                         inp = make_inputs(A, n);
+                        if (const auto & dl = edelta[it.d.get()]) {
+                            auto Ad = std::make_shared<optiq_buffer<uint16_t>>();
+                            Ad->reserve(rows.size() * n);
+                            for (int64_t t : rows) Ad->insert(Ad->end(), dl->begin() + t * n, dl->begin() + (t + 1) * n);
+                            inp->Ad = Ad;
+                            std::vector<int64_t> tokens(rows.size());
+                            for (size_t i = 0; i < rows.size(); ++i) tokens[i] = rows[i] / std::max<int64_t>(1, it.d->token_stride);
+                            inp->first = first_tokens(0, &tokens, it.d->sequence_length);
+                        }
                         ph_gather += us(tg0, tg1); ph_inputs += us(tg1, std::chrono::steady_clock::now());
                     }
                     const auto ts0 = std::chrono::steady_clock::now();
@@ -592,10 +879,8 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
                     if (inp->T > 0) merge_report(tot[i], res.rep);
                     esecs[i] += secs;
                 }
-                const int64_t dn = ++done;
+                ++done;
                 expert_progress.advance();
-                if (dn % 32 == 0) { fprintf(stderr, "%s: expert %lld/%lld  %.1f s\n", items[ex[0]].w.name.c_str(), (long long) dn, (long long) E,
-                                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count()); fflush(stderr); }
             }
             optiq_engine_release();
         };
@@ -683,8 +968,35 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
     }
     // members: expert e over its (token, slot) rows with c = router weight; the shared expert over all tokens with c = gate
     std::vector<std::vector<int64_t>> erows(E);           // row index into dd->X (token * NU + slot)
-    for (int64_t t = 0; t < TA; ++t) for (int64_t k = 0; k < NU; ++k) erows[dd->ids[t * NU + k]].push_back(t * NU + k);
+    std::vector<std::vector<int64_t>> first_rows(M);     // local positions in each member's gathered inputs, shared by all output shards
+    for (int64_t t = 0; t < TA; ++t) {
+        const bool first = g_seq_len > 0 && t % g_seq_len == 0;
+        for (int64_t k = 0; k < NU; ++k) {
+            const int64_t m = dd->ids[t * NU + k];
+            if (first) first_rows[m].push_back((int64_t) erows[m].size());
+            erows[m].push_back(t * NU + k);
+        }
+        if (first && has_sh) first_rows[E].push_back(t);
+    }
     auto member_x = [&](int64_t m) { return m < E ? wd.data.data() + (size_t) m * R * n : ws.data.data(); };
+    // The pull to the vanilla output: the same MoE output made by the bf16 experts from the inputs of the vanilla stream, with the routing the
+    // vanilla model made there. The group starts as minus that output; what the quantized members put on a token is added to it, so the group
+    // holds D = quantized - vanilla, and every member is searched, in the sweeps as before, against a rest that includes the constant
+    const std::shared_ptr<optiq_dump> rdd = ref_dump(wd.name, wd.ne0), rdw = ref_find("moe_weights");
+    const std::shared_ptr<optiq_dump> rds = has_sh ? ref_dump(ws.name, ws.ne0) : nullptr, rdg = has_sh ? ref_find("shexp_gate") : nullptr;
+    const bool ref_ok = rdd && rdw && rdd->nu == NU && rdd->C == wd.ne0 && (int64_t) rdw->X.size() == TA * NU && rdd->Xh.size() == (size_t) (TA * NU) * n &&
+                        (!has_sh || (rds && rds->C == ws.ne0 && rds->Xh.size() == (size_t) TA * ws.ne0 && (!rdg || (int64_t) rdg->X.size() == TA)));
+    if (g_ref && !ref_ok) fprintf(stderr, "%s: the vanilla reference of the group does not match the dumps: the group is fitted without the pull\n", wd.name.c_str());
+    std::vector<std::vector<int64_t>> erows_v;            // the vanilla routing: row index into rdd (token * NU + slot)
+    if (ref_ok) {
+        erows_v.resize(E);
+        for (int64_t t = 0; t < TA; ++t) for (int64_t k = 0; k < NU; ++k) erows_v[rdd->ids[t * NU + k]].push_back(t * NU + k);
+    }
+
+    // The group closes the feed-forward block: it writes into the stream, which already is some distance from the vanilla one after the attention
+    // block; that distance is part of what the output of the group is pulled to take back (null: the graph did not give it)
+    const std::shared_ptr<const optiq_buffer<uint16_t>> drift = ref_ok ? writer_units(drift_mid(D, R, TA), D, wd.name) : nullptr;
+    if (ref_ok && !drift && g_ref) fprintf(stderr, "%s: the distance of the stream after the attention block is not known: the group is pulled to the vanilla output only\n", wd.name.c_str());
 
     // Rows of the group are split over the devices. Every shard keeps its error group (rows x tokens floats) resident while the
     // members go through it, so a member's input rows cross the PCIe bus once per device and pass. With one shard per device
@@ -719,16 +1031,32 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
         S = std::min<int64_t>(R, ((requested + nd - 1) / nd) * nd);
         for (int64_t i = 0; i <= S; ++i) bound.push_back(R * i / S);
     }
-    fprintf(stderr, "group: %lld row shards on %lld devices (rows that fit per device:", (long long) S, (long long) nd);
-    for (int64_t i = 0; i < nd; ++i) fprintf(stderr, " %lld", (long long) cap[i]);
-    fprintf(stderr, ")\n");
+    const std::string group_scope = "L" + L.substr(4, L.size() - 5) + "/MoE";
+    optiq_log::write(stderr, group_scope, optiq_log::tone::label,
+        "%lld routed experts + %d shared | %lld output-row shards | %lld GPUs | build 2 passes + search 2 sweeps",
+        (long long) E, has_sh ? 1 : 0, (long long) S, (long long) nd);
     struct sweep_stat { double k2 = 0, dmax = 0, secs = 0; int64_t brk = 0, sb = 0, eb = 0; };
     std::vector<std::vector<std::vector<uint8_t>>> qshard(S, std::vector<std::vector<uint8_t>>(M));
     std::vector<std::array<sweep_stat, 2>> stat(S);
     std::atomic<bool> failed{false};
     const auto t_all = std::chrono::steady_clock::now();
     const double t_load = std::chrono::duration<double>(t_all - t_enter).count();
-    optiq_progress group_progress(L + "MoE build+search", S * M * 4, true, "members");
+    // Every expert is visited once per shard in each of four phases. These are
+    // work visits, not neurons or distinct experts; build/search costs differ.
+    std::array<std::atomic<int64_t>, 4> phase_done;
+    for (auto & phase : phase_done) phase.store(0);
+    optiq_progress group_progress(group_scope, S * M * 4, true, "", 0, [&] {
+        const char * names[] = {ref_ok ? "reference" : "signal", "starts", "search 1/2", "search 2/2"};
+        std::string text;
+        for (int i = 0; i < 4; ++i) {
+            char percent[32];
+            std::snprintf(percent, sizeof(percent), " %.0f%%", 100.0 * double(phase_done[i].load()) / double(S * M));
+            if (i) text += " | ";
+            text += names[i]; text += percent;
+        }
+        return text;
+    });
+    auto visit_done = [&](int phase) { ++phase_done[phase]; group_progress.advance(); };
 
     auto shard = [&](int64_t si) {
         const int device = devs[si % devs.size()];
@@ -748,9 +1076,58 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
             optiq_mem::gate hold;                 // the memory of Aown, from the issue of the member to its use
         };
         auto member_bytes = [&](int64_t m) -> size_t { return m < E ? erows[m].size() * (size_t) nm(m) * sizeof(float) : 0; };
-        auto make_memb = [&](int64_t m, bool init) {
+        // the vanilla member: its rows come from the bf16 dump as floats, the shared expert too (it has all the tokens)
+        auto member_bytes_v = [&](int64_t m) -> size_t { return m < E ? erows_v[m].size() * (size_t) nm(m) * sizeof(float) : (size_t) TA * nm(m) * sizeof(float); };
+        auto make_memb = [&](int64_t m, bool init, bool vanilla = false) {
             const int n = nm(m);
             memb mb;
+            if (vanilla) {
+                // the member on the vanilla stream: the inputs of the bf16 expert there, the router weights of the vanilla routing
+                const uint16_t * src = m < E ? rdd->Xh.data() : rds->Xh.data();
+                if (m < E) {
+                    const auto & rows = erows_v[m];
+                    mb.T = (int64_t) rows.size();
+                    mb.c.resize(mb.T); mb.tok.resize(mb.T);
+                    if (mb.T) mb.Aown = optiq_owned_array<float>((size_t) mb.T * n);
+                    float * dst = mb.T ? mb.Aown.data() : nullptr;
+                    par_for(mb.T, [&](int64_t b, int64_t e) {
+                        for (int64_t i = b; i < e; ++i) {
+                            const uint16_t * s = src + (size_t) rows[i] * n;
+                            float * d = dst + (size_t) i * n;
+                            // Routes may differ (or be reordered): only compare
+                            // the same expert on the same output token.
+                            const int64_t token = rows[i] / NU;
+                            const float * actual = nullptr;
+                            for (int64_t slot = 0; slot < NU; ++slot) {
+                                const int64_t row = token * NU + slot;
+                                if (dd->ids[row] == m) { actual = static_cast<const optiq_dump &>(*dd).X.data() + size_t(row) * n; break; }
+                            }
+                            for (int l = 0; l < n; ++l) d[l] = actual
+                                ? optiq_reference::within_reference_precision(actual[l], s[l]) : bf16_to_float(s[l]);
+                            mb.c[i] = rdw->X[rows[i]];
+                            mb.tok[i] = (int32_t) (rows[i] / NU);
+                        }
+                    }, 256);
+                } else {
+                    mb.T = TA;
+                    mb.Aown = optiq_owned_array<float>((size_t) TA * n);
+                    float * dst = mb.Aown.data();
+                    par_for(TA, [&](int64_t b, int64_t e) {
+                        for (int64_t t = b; t < e; ++t) {
+                            const uint16_t * s = src + (size_t) t * n;
+                            float * d = dst + (size_t) t * n;
+                            const float * actual = static_cast<const optiq_dump &>(*ds).X.data() + size_t(t) * n;
+                            for (int l = 0; l < n; ++l)
+                                d[l] = optiq_reference::within_reference_precision(actual[l], s[l]);
+                        }
+                    }, 256);
+                    if (rdg) mb.c.assign(rdg->X.begin(), rdg->X.end()); else mb.c.assign((size_t) TA, 1.0f);
+                    mb.tok.resize(TA);
+                    for (int64_t t = 0; t < TA; ++t) mb.tok[t] = (int32_t) t;
+                }
+                mb.A = mb.T ? mb.Aown.data() : nullptr;
+                return mb;
+            }
             if (m < E) {
                 const auto & rows = erows[m];
                 mb.T = (int64_t) rows.size();
@@ -787,7 +1164,9 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
                 dequant(qcur[m].data(), Rs, n, xq, qm(m));
                 mb.err.resize((size_t) Rs * n);
                 const float * x = xs(m);
-                par_for((int64_t) mb.err.size(), [&](int64_t b, int64_t e) { for (int64_t i = b; i < e; ++i) mb.err[i] = xq[i] - x[i]; }, 1 << 16);
+                // what the member adds to the group: its error; with the pull to the vanilla output, the whole start (the bf16 part of it is the
+                // output of the member on its own input, which the vanilla output is compared with)
+                par_for((int64_t) mb.err.size(), [&](int64_t b, int64_t e) { for (int64_t i = b; i < e; ++i) mb.err[i] = ref_ok ? xq[i] : xq[i] - x[i]; }, 1 << 16);
             }
             return mb;
         };
@@ -797,21 +1176,24 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
         const size_t kAhead = getenv("OPTIQ_AHEAD") ? (size_t) std::max(1, atoi(getenv("OPTIQ_AHEAD"))) : 4;
         // two passes over the members, one error group alive at a time: the bf16 output of the group (only for the row sizes
         // t_r) and then the error of the start. Both groups at once would not fit next to the model for the rows of a device
-        std::unique_ptr<optiq_group, decltype(&optiq_group_free)> gD_owner(nullptr, optiq_group_free);
+        // With the pull to the vanilla output the group of the first pass (minus the vanilla output) is the one the second pass adds the
+        // quantized members to: one group, as before, not two
+        std::unique_ptr<optiq_group, decltype(&optiq_group_free)> gD_owner(nullptr, optiq_group_free), vanilla_group(nullptr, optiq_group_free);
         std::vector<float> tsig(Rs);
         for (int pass = 0; pass < 2 && !failed; ++pass) {
-            std::unique_ptr<optiq_group, decltype(&optiq_group_free)> own(optiq_group_create(device, Rs, TA), optiq_group_free);
+            std::unique_ptr<optiq_group, decltype(&optiq_group_free)> own(ref_ok && pass == 1 ? vanilla_group.release() : optiq_group_create(device, Rs, TA), optiq_group_free);
             if (!own) { fprintf(stderr, "no memory for the output group (%lld x %lld)\n", (long long) Rs, (long long) TA); failed = true; return; }
             std::deque<std::future<memb>> ahead;
             int64_t issued = 0;
             const bool init = pass == 1;
+            const bool vanilla = ref_ok && pass == 0;           // the members of the first pass are the vanilla ones
             auto fill = [&]() {
                 while (ahead.size() < kAhead && issued < M) {
-                    optiq_mem::gate g(member_bytes(issued), "MoE member", ahead.empty());
+                    optiq_mem::gate g(vanilla ? member_bytes_v(issued) : member_bytes(issued), "MoE member", ahead.empty());
                     if (!g.ok()) break;               // not enough memory for one more ahead: the device gets on with what it has
                     const int64_t m = issued++;
-                    ahead.push_back(std::async(std::launch::async, [&make_memb, m, init, g = std::move(g)]() mutable {
-                        memb mb = make_memb(m, init);
+                    ahead.push_back(std::async(std::launch::async, [&make_memb, m, init, vanilla, g = std::move(g)]() mutable {
+                        memb mb = make_memb(m, init, vanilla);
                         mb.hold = std::move(g);
                         return mb;
                     }));
@@ -823,22 +1205,31 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
                 memb mb = ahead.front().get();
                 ahead.pop_front();
                 fill();
-                if (mb.T == 0) { group_progress.advance(); continue; }
+                if (mb.T == 0) { visit_done(pass); continue; }
                 const int n = nm(m);
-                if (optiq_group_add(own.get(), mb.A, mb.T, n, init ? mb.err.data() : xs(m), Rs, mb.c.data(), mb.tok.data(), 1.0f)) { failed = true; break; }
-                group_progress.advance();
+                const auto & first = first_rows[m];
+                const int rc = init && ref_ok && !first.empty()
+                    ? optiq_group_add_start(own.get(), mb.A, mb.T, n, mb.err.data(), Rs, mb.c.data(), mb.tok.data(), xs(m), first.data(), (int64_t) first.size())
+                    : optiq_group_add(own.get(), mb.A, mb.T, n, init ? mb.err.data() : xs(m), Rs, mb.c.data(), mb.tok.data(), vanilla ? -1.0f : 1.0f);
+                if (rc) { failed = true; break; }
+                visit_done(pass);
             }
             if (failed) return;
             if (!init) {
                 std::vector<double> s2(Rs), mx(Rs);
                 if (optiq_group_row_stats(own.get(), s2.data(), mx.data())) { failed = true; return; }
                 for (int64_t r = 0; r < Rs; ++r) tsig[r] = (float) sqrt(s2[r] / (double) TA);
+                if (ref_ok) {
+                    // tsig includes every vanilla token. BOS then starts at zero: only quantization error is fitted there.
+                    if (g_seq_len > 0 && optiq_group_clear_first(own.get(), g_seq_len)) { failed = true; return; }
+                    if (drift && optiq_group_add_drift(own.get(), drift->data(), R, r0, g_seq_len)) { failed = true; return; }
+                    vanilla_group = std::move(own);
+                }
             } else {
                 gD_owner = std::move(own);
             }
         }
         if (failed) return;
-        if (si == 0) fprintf(stderr, "group: load %.1f s, built at %.1f s\n", t_load, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count());
         optiq_group * gD = gD_owner.get();
         for (int sweep = 0; sweep < 2 && !failed; ++sweep) {
             optiq_report tot{};
@@ -863,7 +1254,7 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
                 memb mb = sweep_ahead.front().get();
                 sweep_ahead.pop_front();
                 sweep_fill();
-                if (mb.T == 0) { group_progress.advance(); continue; }
+                if (mb.T == 0) { visit_done(2 + sweep); continue; }
                 const int n = nm(m);
                 const size_t rb = ggml_row_size((ggml_type) qm(m), n);
                 const uint8_t * plain = (m < E ? pwd->plain.data() + (size_t) m * R * rb : pws->plain.data()) + (size_t) r0 * rb;
@@ -871,12 +1262,12 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
                 optiq_slice sl{};
                 sl.group = gD; sl.tok = mb.tok.data();
                 sl.x = xs(m); sl.nrow = Rs; sl.n = n; sl.A = mb.A; sl.T = mb.T; sl.c = mb.c.data(); sl.t = tsig.data();
-                sl.starts = starts; sl.n_starts = 2; sl.device = device; sl.type = oq_type_of(qm(m));
+                sl.starts = starts; sl.n_starts = is_iquant(qm(m)) ? 1 : 2; sl.device = device; sl.type = oq_type_of(qm(m));
                 result res;
                 res.blocks.resize(ggml_row_size((ggml_type) qm(m), n) * Rs);
                 auto t0 = std::chrono::steady_clock::now();
                 if (optiq_engine_run(&sl, res.blocks.data(), &res.rep)) { fprintf(stderr, "engine failed on member %lld\n", (long long) m); failed = true; break; }
-                group_progress.advance();
+                visit_done(2 + sweep);
                 secs_tot += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 tot.start_broken += res.rep.start_broken; tot.end_broken += res.rep.end_broken;
                 qcur[m] = std::move(res.blocks);
@@ -920,11 +1311,12 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
             const sweep_stat & st = stat[si][sweep];
             k2 += st.k2; brk += st.brk; sb += st.sb; eb += st.eb; dmax = std::max(dmax, st.dmax); secs = std::max(secs, st.secs);
         }
-        printf("group sweep %d: MoE output rows %lld  mean kappa2 %.4e  rows with a broken token %lld  max|D|/t %.3f  member broken rows %lld -> %lld  %.1f s (%lld shards)\n",
-               sweep, (long long) R, k2 / R, (long long) brk, dmax, (long long) sb, (long long) eb, secs, (long long) S);
+        optiq_log::write(stdout, group_scope, optiq_log::tone::complete,
+            "search %d/2 | output rows %lld | broken %lld | kappa2 %.4e | max|D|/t %.3f | expert-row checks broken %lld -> %lld | %.1fs",
+            sweep + 1, (long long) R, (long long) brk, k2 / R, dmax, (long long) sb, (long long) eb, secs);
     }
-    printf("group: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count());
-    fflush(stdout);
+    optiq_log::write(stdout, group_scope, optiq_log::tone::complete, "done | load %.1fs | build + search %.1fs", t_load,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count());
     // the rows of a member: the shards one after the other
     std::vector<uint8_t> all_q;
     for (int64_t m = 0; m < E; ++m) for (int64_t si = 0; si < S; ++si) all_q.insert(all_q.end(), qshard[si][m].begin(), qshard[si][m].end());
@@ -969,7 +1361,7 @@ void optiq_prefetch_layer(int layer, int qtype) {
 }
 
 int optiq_run_stage(int layer, int stage, int device, optiq_dumps & dumps, std::map<std::string, std::vector<uint8_t>> * qout,
-                    const std::string & out_dir, int qtype) {
+                    const std::string & out_dir, int qtype, const optiq_dumps * ref) {
     g_qtype = qtype;
     ggml_quantize_init((ggml_type) g_qtype);
     const std::string L = "blk." + std::to_string(layer) + ".";
@@ -979,7 +1371,9 @@ int optiq_run_stage(int layer, int stage, int device, optiq_dumps & dumps, std::
     sink out;
     out.mem = qout;
     out.dir = out_dir;
+    g_ref = ref;
     const int rc = st.group ? run_group_stage(L, st, devs, dumps, out) : run_plain_stage(st.weights, L, devs, dumps, out);
+    g_ref = nullptr;
     optiq_engine_trim();                    // the pools keep what the stage allocated (the sizes differ from stage to stage): give it back
     return rc;
 }

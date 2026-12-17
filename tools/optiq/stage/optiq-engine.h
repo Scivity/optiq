@@ -7,13 +7,23 @@ extern "C" {
 #endif
 
 // the error of an output group (the MoE output: all experts and the shared expert) kept on the device, [R][TA]:
-// D[r][t] is the sum of the contributions c_t (A_t . e_r) of all members that have token t. A member being optimised
-// is taken out of the group by the engine, searched against the rest, and put back, nothing goes through the host
+// D contains member quantization errors and, with a reference, upstream/routing
+// drift plus the residual correction. The engine removes only the current
+// member's quantization error, searches against the fixed rest, then adds it back.
 typedef struct optiq_group optiq_group;
 optiq_group * optiq_group_create(int device, int64_t R, int64_t TA);
 void optiq_group_free(optiq_group * g);
 // D[r][tok[i]] += alpha c_i (A_i . E_r) for i < T (tok NULL: identity), A [T][n], E [R][n], c [T] or NULL
 int optiq_group_add(optiq_group * g, const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, const int32_t * tok, float alpha);
+// Adds the initial quantized output E, subtracting the original weights W on first_rows only.
+// first_rows[nfirst] are sorted local row indices into A (BOS positions of this member).
+int optiq_group_add_start(optiq_group * g, const float * A, int64_t T, int n, const float * E, int64_t R, const float * c,
+                          const int32_t * tok, const float * W, const int64_t * first_rows, int64_t nfirst);
+// Clears the first position of each sequence after the vanilla row statistics have been computed.
+int optiq_group_clear_first(optiq_group * g, int seq);
+// adds to the group the distance of the stream from the vanilla one where the group writes into it: S [TA][ld] bf16, the group rows are the channels
+// col0 .. of it; the first token of every `seq` tokens is left out (seq = 0: none)
+int optiq_group_add_drift(optiq_group * g, const uint16_t * S, int64_t ld, int64_t col0, int seq);
 // per row sum of D^2 and max |D| over the TA tokens
 int optiq_group_row_stats(optiq_group * g, double * sum2, double * max_abs);
 
@@ -27,15 +37,27 @@ typedef struct {
     int64_t       nrow;
     int           n;
     const float * A;          // [T][n] the real inputs of the slice
+    const uint16_t * Ad;      // [T][n] BF16(Aq-Av), subtracted in FP32 before compression; NULL without reference.
+                              // Dense J uses c Aq e; only kappa2 includes the clipped pull c W Ad + S.
+                              // NULL in group mode: the group buffer already contains the reference correction.
+    const uint16_t * S;       // [T][S_ld] bf16 or NULL: the distance of the stream from the vanilla one where this tensor writes into it (it closes a block);
+                              // the first nrow channels are the rows of the slice. The tensor is pulled also to take it back: the pull of a row is
+                              // c W Ad' + S, and the energy of D + pull is the distance of the stream after the block
+    int64_t       S_ld;
+    int           pull_head; // >0: normalized group width (attention head or full output); slices contain complete groups
+    const uint8_t * pull_groups; // [nrow/pull_head] or NULL: flags for normalized groups (gates/V may be unnormalized)
+    float         pull_rms_eps; // small-reference-norm fallback threshold; J's bound uses the vanilla signal, not the projected ray
+    const uint8_t * first;    // [T] or NULL: sequence starts keep local quantization protection but no upstream pull.
     int64_t       T;
     const float * c;          // [T] or NULL
-    const float * t;          // [nrow] sigma of the bf16 output of every row over the output tokens; NULL: the engine
-                              // takes it over the slice tokens (no group)
-    const void * const * starts;   // quantizations (of `type`) to start from, nrow * n / 256 blocks each; in group mode
+    const float * t;          // [nrow] reference output RMS, without mean subtraction; required for groups. NULL: the engine
+                              // uses RMS(c W (A - Ad)) over the slice tokens (no group), or RMS(c W A) without Ad.
+                              // Ad reconstructs the vanilla input; S and ray projection do not change this reference.
+    const void * const * starts;   // quantizations (of `type`) to start from, nrow * n / oq_fmt.qk blocks each; in group mode
                                    // starts[0] must be the quantization whose contribution the group holds
     int           n_starts;
     int           device;
-    int           type;       // OQ_Q2_K .. OQ_Q6_K of optiq-fmt.h (0: Q4_K)
+    int           type;       // OQ_* identifier from optiq-fmt.h (0 defaults to Q4_K)
     uint64_t      share_id;   // != 0: A, c, T and n are unchanged for this id. Reuse the Gram matrix and, on the
                               // resident path, the device copy of A (gate and up of one expert).
 } optiq_slice;
@@ -47,6 +69,10 @@ typedef struct {
     double  dmax;             // largest max |D| / t
     int     passes;
     int     j_iters;
+    int64_t j_probe_rows;      // row/probe objectives evaluated by phase 1 line search (not starts/model preparation)
+    int64_t j_probe_rows_full; // same probe batches without retiring rows that already chose a winner
+    int64_t j_model_rows;      // row/iteration models prepared by phase 1
+    int64_t j_retired_rows;    // rows with no positive model proposal; rejected positive proposals remain eligible
 } optiq_report;
 
 int optiq_engine_run(const optiq_slice * slice, void * blocks, optiq_report * rep);

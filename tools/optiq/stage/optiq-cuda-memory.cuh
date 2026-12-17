@@ -205,8 +205,15 @@ struct oq_tile_set {
 };
 static thread_local oq_tile_set oq_tiles_cached;
 
+__global__ void oq_k_bf16_to_f32(const uint16_t * src, float * dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __uint_as_float((uint32_t) src[i] << 16);
+}
+
 // Two independent slots. A slot's host and device memory cannot be overwritten
 // until its consumed event completes. Copy(k+1) overlaps compute(k).
+// The source can be bf16 (init16): the tiles cross the bus at half the size and are widened to float on the device (one tile at a time), so what
+// the compute sees is the same
 class oq_activation_tiles {
     struct slot {
         float * host = nullptr;
@@ -222,6 +229,8 @@ class oq_activation_tiles {
     uint64_t transferred = 0, passes = 0;
     size_t slot_bytes = 0;
     bool complete = false, direct = false;
+    size_t esz = sizeof(float);              // bytes of an element of the source: 4, or 2 for a bf16 source
+    float * wide = nullptr;                  // bf16 source: the tile widened to float
     double host_copy_seconds = 0, slot_wait_seconds = 0, pipeline_seconds = 0;
 public:
     oq_activation_tiles() = default;
@@ -255,9 +264,26 @@ public:
             }
             if (copy) cudaStreamDestroy(copy);
         }
+        if (wide) cudaFree(wide);
         cudaSetDevice(original);
     }
     int64_t capacity() const { return tile; }
+    // a bf16 source [T][n]: the same tiles (in rows) as a float source of the same budget, widened on the device; not kept for the next call
+    cudaError_t init16(const uint16_t * a, int64_t T, int n, size_t bytes) {
+        if (source || !a || T <= 0 || n <= 0 || !bytes) return cudaErrorInvalidValue;
+        source = reinterpret_cast<const float *>(a); esz = sizeof(uint16_t); count = T; width = n; cudaGetDevice(&device);
+        tile = std::min<int64_t>(T, std::min<int64_t>(INT_MAX, std::max<size_t>(1, bytes / (size_t(n) * sizeof(float)))));
+        const size_t size = size_t(tile) * n * esz;
+        slot_bytes = size;
+        auto e = cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking); if (e != cudaSuccess) return e;
+        for (auto & s : slots) {
+            e = cudaHostAlloc((void **) &s.host, size, cudaHostAllocDefault); if (e != cudaSuccess) return e;
+            e = cudaMalloc((void **) &s.device, size); if (e != cudaSuccess) return e;
+            e = cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming); if (e != cudaSuccess) return e;
+            e = cudaEventCreateWithFlags(&s.consumed, cudaEventDisableTiming); if (e != cudaSuccess) return e;
+        }
+        return cudaMalloc((void **) &wide, size_t(tile) * n * sizeof(float));
+    }
     // direct: `a` is registered with the driver (oq_pinned_range); its tiles go to the device without a staging copy
     cudaError_t init(const float * a, int64_t T, int n, size_t bytes, bool read_in_place = false) {
         if (source || !a || T <= 0 || n <= 0 || !bytes) return cudaErrorInvalidValue;
@@ -299,7 +325,13 @@ public:
             auto e = cudaStreamWaitEvent(cudaStreamPerThread, s.ready, 0);
             if (e != cudaSuccess) return -1;
             const int64_t start = k * tile, size = std::min(tile, count - start);
-            if (compute(s.device, start, size)) return -1;
+            const float * tile_data = s.device;
+            if (esz == sizeof(uint16_t)) {
+                const int64_t elements = size * width;
+                oq_k_bf16_to_f32<<<(unsigned) ((elements + 255) / 256), 256, 0, cudaStreamPerThread>>>(reinterpret_cast<const uint16_t *>(s.device), wide, elements);
+                tile_data = wide;
+            }
+            if (compute(tile_data, start, size)) return -1;
             e = cudaEventRecord(s.consumed, cudaStreamPerThread);
             if (e != cudaSuccess) return -1;
             s.used = true;
@@ -312,15 +344,15 @@ public:
             if (s.used && cudaEventSynchronize(s.consumed) != cudaSuccess) return -1;
             slot_wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
             const int64_t start = k * tile, size = std::min(tile, count - start);
-            const float * from = source + size_t(start) * width;
+            const void * from = reinterpret_cast<const char *>(source) + size_t(start) * width * esz;
             if (!direct) {
                 const auto copy_start = std::chrono::steady_clock::now();
-                optiq_parallel_copy(s.host, from, size_t(size) * width * sizeof(float));
+                optiq_parallel_copy(s.host, from, size_t(size) * width * esz);
                 host_copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_start).count();
                 from = s.host;
             }
-            transferred += size_t(size) * width * sizeof(float);
-            auto e = cudaMemcpyAsync(s.device, from, size_t(size) * width * sizeof(float), cudaMemcpyHostToDevice, copy);
+            transferred += size_t(size) * width * esz;
+            auto e = cudaMemcpyAsync(s.device, from, size_t(size) * width * esz, cudaMemcpyHostToDevice, copy);
             if (e != cudaSuccess) return -1;
             if (cudaEventRecord(s.ready, copy) != cudaSuccess) return -1;
             if (k && consume(k - 1)) return -1;
