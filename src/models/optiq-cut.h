@@ -34,11 +34,40 @@ struct optiq_cut {
 
     bool active() const { return last >= 0; }
 
+    // Observe the actual residual contribution before scatter. For mHC this
+    // is comb*residual, not the layer-entry stream. Keep this diagnostic
+    // branch separate so observing it never renames a writer matmul.
+    template<class Callback>
+    ggml_tensor * observe_hc(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * output,
+                            ggml_tensor * residual, ggml_tensor * comb, int il, Callback && cb) const {
+        if (!active() || il < 0) return output;
+        output = ggml_scale(ctx, output, 1.0f);
+        cb(output, "hc_block_out", il);
+        ggml_tensor * base = nullptr;
+        if (comb) {
+            const int64_t width = residual->ne[0], hc = residual->ne[1], tokens = residual->ne[2];
+            for (int64_t dst = 0; dst < hc; ++dst) {
+                ggml_tensor * mixed = nullptr;
+                for (int64_t src = 0; src < hc; ++src) {
+                    auto * stream = ggml_view_2d(ctx, residual, width, tokens, residual->nb[2], src * residual->nb[1]);
+                    auto * weight = ggml_view_2d(ctx, comb, 1, tokens, comb->nb[2], dst * comb->nb[0] + src * comb->nb[1]);
+                    auto * term = ggml_mul(ctx, stream, weight);
+                    mixed = mixed ? ggml_add(ctx, mixed, term) : term;
+                }
+                mixed = ggml_reshape_3d(ctx, mixed, width, 1, tokens);
+                base = base ? ggml_concat(ctx, base, mixed, 1) : mixed;
+            }
+        } else base = ggml_scale(ctx, residual, 1.0f);
+        cb(base, "hc_residual", il);
+        ggml_build_forward_expand(graph, base);
+        return output;
+    }
+
     int end(int n_layer) const { return last >= 0 ? std::min(n_layer, last + 1) : n_layer; }
 
-    // the stream entering layer `first`: a node of its own for the tool to write into
+    // the stream entering layer `first`: a node of its own for the tool to write into (or, at layer 0, to read the embeddings from)
     ggml_tensor * enter(ggml_context * ctx, ggml_tensor * cur) const {
-        if (first <= 0) {
+        if (first <= 0 && !active()) {
             return cur;
         }
         cur = ggml_scale(ctx, cur, 1.0f);

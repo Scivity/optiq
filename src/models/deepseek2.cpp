@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams) const {
     // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
@@ -412,6 +413,7 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
 llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     // lite variants include DeepSeek-V2-Lite, GigaChat3-10B-A1.8B
     bool is_ocr = model.arch == LLM_ARCH_DEEPSEEK2OCR;
 
@@ -442,7 +444,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inpL;
 
     // {n_embd, n_tokens}
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = cut.enter(ctx0, build_inp_embd(model.tok_embd));
 
     // (optional) temperature tuning - used by mistral-large
     ggml_tensor * inp_attn_scale = nullptr;
@@ -458,7 +460,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -681,6 +683,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
         // input for next layer
         inpL = cur;
     }
+    if (cut.leave(gf, res, inpL)) return;
     cur = inpL;
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 #include <sstream>
 
@@ -121,6 +122,7 @@ std::unique_ptr<llm_graph_context> llama_model_granite::build_arch_graph(const l
 }
 
 llama_model_granite::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
 
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
@@ -130,7 +132,7 @@ llama_model_granite::graph::graph(const llm_graph_params & params) : llm_graph_c
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = cut.enter(ctx0, build_inp_embd(model.tok_embd));
 
     // inp_pos - built only if rope enabled
     ggml_tensor * inp_pos = nullptr;
@@ -141,7 +143,7 @@ llama_model_granite::graph::graph(const llm_graph_params & params) : llm_graph_c
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
 
         // Granite Vision 4.1 deepstack: inject the projector stream that
         // targets decoder layer `il` before the decoder runs.
@@ -181,6 +183,7 @@ llama_model_granite::graph::graph(const llm_graph_params & params) : llm_graph_c
         // input for next layer
         inpL = cur;
     }
+    if (cut.leave(gf, res, inpL)) return;
     cur = inpL;
 
     cur = build_norm(cur,

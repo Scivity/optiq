@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 void llama_model_rwkv7::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,                hparams.f_norm_eps, false);
@@ -123,6 +124,7 @@ std::unique_ptr<llm_graph_context> llama_model_rwkv7::build_arch_graph(const llm
 
 llama_model_rwkv7::graph::graph(const llm_graph_params & params) :
     llm_build_rwkv7_base(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     GGML_ASSERT(hparams.token_shift_count == 2);
 
     ggml_tensor * cur;
@@ -131,6 +133,7 @@ llama_model_rwkv7::graph::graph(const llm_graph_params & params) :
 
     inpL = build_inp_embd(model.tok_embd);
     inpL = build_norm(inpL, model.tok_norm, model.tok_norm_b, LLM_NORM, 0);
+    inpL = cut.enter(ctx0, inpL);
 
     auto * rs_inp = build_rs_inp();
 
@@ -140,7 +143,7 @@ llama_model_rwkv7::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         const llama_layer * layer = &model.layers[il];
         inpL                      = ggml_reshape_3d(ctx0, inpL, n_embd, n_seq_tokens, n_seqs);
 
@@ -198,6 +201,7 @@ llama_model_rwkv7::graph::graph(const llm_graph_params & params) :
         // input for next layer
         inpL = cur;
     }
+    if (cut.leave(gf, res, inpL)) return;
     cur = inpL;
     cur = build_norm(cur, model.output_norm, model.output_norm_b, LLM_NORM, -1);
 

@@ -1,9 +1,13 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 #include "llama-memory-recurrent.h"
 
 llm_build_rwkv7_base::llm_build_rwkv7_base(const llm_graph_params & params) :
-    llm_graph_context(params) {}
+    llm_graph_context(params) {
+    if (optiq_cut::from_env().first > 0)
+        throw std::runtime_error("RWKV7 OptiQ requires prefix replay to preserve the first-layer V residual");
+}
 
 ggml_tensor * llm_build_rwkv7_base::build_rwkv7_channel_mix(const llama_layer * layer,
                                                             ggml_tensor *       cur,

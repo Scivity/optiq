@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "optiq-cut.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -435,9 +436,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
 
+    block_out = optiq_cut::from_env().observe_hc(ctx0, gf, block_out, residual, nullptr, il,
+        [&](ggml_tensor * t, const char * name, int layer) { cb(t, name, layer); });
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, inject);
     w = ggml_scale(ctx0, w, 2.0f);
+    cb(w, "hc_post_w", il);
 
     ggml_tensor * cur = nullptr;
     if (cparams.fused_dsv4_hc_post && il >= 0) {

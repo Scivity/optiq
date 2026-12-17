@@ -1,5 +1,6 @@
 #include "llama-hparams.h"
 #include "models.h"
+#include "optiq-cut.h"
 
 #include "llama-kv-cache-dsv4.h"
 
@@ -419,6 +420,8 @@ ggml_tensor * llama_model_deepseek4::graph::build_hc_post(
     GGML_ASSERT(x->ne[0] == n_embd);
     GGML_ASSERT(residual->ne[1] == hparams.dsv4_hc_mult);
 
+    x = optiq_cut::from_env().observe_hc(ctx0, gf, x, residual, comb, il,
+        [&](ggml_tensor * t, const char * name, int layer) { cb(t, name, layer); });
     if (cparams.fused_dsv4_hc_post) {
         ggml_tensor * result = ggml_dsv4_hc_post(ctx0, x, residual, post, comb);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, result, il});
@@ -1201,6 +1204,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
 
 llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
     llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     ggml_tensor * cur;
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
@@ -1214,8 +1218,9 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inpL = ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens);
     inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_tokens, 1);
     cb(inpL, "hc_init", -1);
+    inpL = cut.enter(ctx0, inpL);
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = build_hc_mean(inpL);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -1301,6 +1306,8 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_last", il);
     }
+
+    if (cut.leave(gf, res, inpL)) return;
 
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
         res->t_layer_inp[n_layer] = build_hc_mean(inpL);

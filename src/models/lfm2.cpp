@@ -233,6 +233,7 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
         }
 
         cur = ggml_add(ctx0, prev_cur, cur);
+        cb(cur, "attn_residual", il);
 
         auto * ffn_norm_out = build_norm(cur, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(ffn_norm_out, "model.layers.{}.ffn_norm", il);

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 #include "llama-kv-cache-msa.h"
 #include <cmath>
 #include <vector>
@@ -215,6 +216,7 @@ ggml_tensor * llama_model_minimax_m3::graph::build_attn_msa_fa(
 }
 
 llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     const int64_t n_embd_head = hparams.n_embd_head_v();
     const auto & mm = static_cast<const llama_model_minimax_m3 &>(model);
 
@@ -224,7 +226,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = cut.enter(ctx0, build_inp_embd(model.tok_embd));
 
     ggml_tensor * inp_pos = build_inp_pos();
 
@@ -309,7 +311,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
     const bool extract_last = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -604,6 +606,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
         }
     }
 
+    if (cut.leave(gf, res, inpL)) return;
     cur = inpL;
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);

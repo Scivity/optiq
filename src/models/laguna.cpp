@@ -5,6 +5,7 @@
 // gate. Shares the MoE/gate structure with afmoe.
 
 #include "models.h"
+#include "optiq-cut.h"
 
 void llama_model_laguna::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -165,13 +166,14 @@ std::unique_ptr<llm_graph_context> llama_model_laguna::build_arch_graph(const ll
 }
 
 llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = cut.enter(ctx0, build_inp_embd(model.tok_embd));
     // No MuP embedding scale (laguna omits this; afmoe scales by sqrt(hidden)).
 
     ggml_tensor * inp_pos = build_inp_pos();
@@ -184,7 +186,7 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         const int64_t n_head_il   = hparams.n_head(il);
         const int64_t n_head_kv_il = hparams.n_head_kv(il);
 
@@ -314,6 +316,7 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
         inpL = cur;
     }
 
+    if (cut.leave(gf, res, inpL)) return;
     cur = inpL;
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);

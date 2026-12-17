@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-dsa.h"
@@ -485,7 +486,9 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_engram(
 
     // the gate is deepseek41's: engram_gate folds norm_key.w * norm_query.w
     ggml_tensor * egate = ggml_is_quantized(layer.engram_gate->type) ? ggml_cast(ctx0, layer.engram_gate, GGML_TYPE_F32) : layer.engram_gate;
-    ggml_tensor * dot = ggml_mul(ctx0, ggml_mul(ctx0, ggml_rms_norm(ctx0, x, HY_V4_FLASH_ENGRAM_EPS), ggml_rms_norm(ctx0, key, HY_V4_FLASH_ENGRAM_EPS)), egate);
+    ggml_tensor * gate_inp = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, HY_V4_FLASH_ENGRAM_EPS), ggml_rms_norm(ctx0, key, HY_V4_FLASH_ENGRAM_EPS));
+    cb(gate_inp, "engram_gate_inp", il);
+    ggml_tensor * dot = ggml_mul(ctx0, gate_inp, egate);
     dot = ggml_scale(ctx0, ggml_sum_rows(ctx0, dot), 1.0f/sqrtf((float) n_embd));
     cb(dot, "engram_dot", il);
 
@@ -588,6 +591,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_hc_post(
     GGML_ASSERT(x->ne[0] == n_embd);
     GGML_ASSERT(residual->ne[1] == hc);
 
+    x = optiq_cut::from_env().observe_hc(ctx0, gf, x, residual, nullptr, il,
+        [&](ggml_tensor * t, const char * name, int layer) { cb(t, name, layer); });
     // comb is the identity here: each stream keeps its own residual, hy_v4 has no cross-stream mix
     if (cparams.fused_dsv4_hc_post) {
         ggml_tensor * result = ggml_dsv4_hc_post(ctx0, x, residual, post, nullptr);
@@ -956,6 +961,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(
 
 llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
+    if (cut.first > 0) throw std::runtime_error("hy_v4_flash OptiQ requires prefix replay for sparse indexer and Engram state");
     const int64_t hc = hparams.dsv4_hc_mult;
 
     ggml_tensor * cur;
@@ -978,7 +985,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
             static_cast<const llama_model_hy_v4_flash &>(model), inp_attn->get_dsa()->mctx->get_mla());
     std::vector<ggml_tensor *> engram_rows;
     std::vector<ggml_tensor *> engram_valid;
-    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
+    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < cut.end(n_layer); ++il) {
         if (!hparams.is_ple(il)) {
             continue;
         }
@@ -1009,8 +1016,9 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     ggml_tensor * inpL = ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens);
     inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_tokens, 1);
     cb(inpL, "hc_init", -1);
+    inpL = cut.enter(ctx0, inpL);
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         const auto & layer = model.layers[il];
 
         // Engram writes into the streams before the attention pre-mix reads them
@@ -1052,6 +1060,8 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
     }
+
+    if (cut.leave(gf, res, inpL)) return;
 
     // prune the output rows after all streams, or after the nextn state when it needs every row
     if (crop_before_nextn(inp_out_ids)) {

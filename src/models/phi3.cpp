@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 void llama_model_phi3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -66,6 +67,7 @@ std::unique_ptr<llm_graph_context> llama_model_phi3::build_arch_graph(const llm_
 
 template<bool iswa>
 llama_model_phi3::graph<iswa>::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -73,7 +75,7 @@ llama_model_phi3::graph<iswa>::graph(const llm_graph_params & params) : llm_grap
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = cut.enter(ctx0, build_inp_embd(model.tok_embd));
 
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
@@ -88,7 +90,7 @@ llama_model_phi3::graph<iswa>::graph(const llm_graph_params & params) : llm_grap
     }
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         auto * residual = inpL;
 
         // self-attention
@@ -122,6 +124,7 @@ llama_model_phi3::graph<iswa>::graph(const llm_graph_params & params) : llm_grap
         }
         cur = ggml_add(ctx0, cur, residual);
         residual = cur;
+        cb(cur, "ffn_inp", il);
 
         cur = build_norm(cur,
                 model.layers[il].ffn_norm, model.layers[il].ffn_norm_b,
@@ -160,6 +163,7 @@ llama_model_phi3::graph<iswa>::graph(const llm_graph_params & params) : llm_grap
         // input for next layer
         inpL = cur;
     }
+    if (cut.leave(gf, res, inpL)) return;
     cur = build_norm(inpL,
             model.output_norm,
             model.output_norm_b,

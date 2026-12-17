@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
@@ -392,7 +393,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
 
     // quantized copy has no binary-op kernel
     ggml_tensor * egate = ggml_is_quantized(layer.engram_gate->type) ? ggml_cast(ctx0, layer.engram_gate, GGML_TYPE_F32) : layer.engram_gate;
-    ggml_tensor * dot = ggml_mul(ctx0, ggml_mul(ctx0, ggml_rms_norm(ctx0, x, norm_rms_eps), ggml_rms_norm(ctx0, key, norm_rms_eps)), egate);
+    ggml_tensor * gate_inp = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, norm_rms_eps), ggml_rms_norm(ctx0, key, norm_rms_eps));
+    cb(gate_inp, "engram_gate_inp", il);
+    ggml_tensor * dot = ggml_mul(ctx0, gate_inp, egate);
     dot = ggml_scale(ctx0, ggml_sum_rows(ctx0, dot), 1.0f/sqrtf((float) n_embd));
     cb(dot, "engram_dot", il);
 
@@ -783,6 +786,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     llama_model_deepseek4::graph(params, no_build{}) {
     const auto & model = static_cast<const llama_model_deepseek41 &>(this->model);
+    const optiq_cut cut = optiq_cut::from_env();
+    if (cut.first > 0) throw std::runtime_error("deepseek41 OptiQ requires prefix replay for lagged mHC and shared KV/top-k state");
 
     static const bool sparse_env = dsv41_env_on("LLAMA_DSV41_SPARSE");
     sparse = sparse_env;
@@ -802,7 +807,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
     std::vector<ggml_tensor *> engram_rows;
-    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
+    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < cut.end(n_layer); ++il) {
         if (!hparams.is_ple(il)) {
             continue;
         }
@@ -841,11 +846,12 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     const int64_t hc = hparams.dsv4_hc_mult;
     ggml_tensor * inpL = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(inpL, "hc_init", -1);
+    inpL = cut.enter(ctx0, inpL);
 
     // single-pass mHC: the pre-mix used to collapse the stream lags one sublayer
     ggml_tensor * pre_prev = nullptr;
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         const auto & layer = model.layers[il];
 
         const int e = model.engram_index(il);
@@ -927,6 +933,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
     }
+
+    if (cut.leave(gf, res, inpL)) return;
 
     // no hc_head: collapse with the last FFN's pre-mix
     if (inp_out_ids) {

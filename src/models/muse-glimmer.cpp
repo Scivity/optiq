@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -57,6 +58,7 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
 
 llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -69,6 +71,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     inpL = build_inp_embd(model.tok_embd);
     inpL = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, -1);
     cb(inpL, "embd_norm", -1);
+    inpL = cut.enter(ctx0, inpL);
 
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv_iswa();
@@ -76,7 +79,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
 
@@ -162,6 +165,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         inpL = cur;
     }
 
+    if (cut.leave(gf, res, inpL)) return;
     cur = inpL;
 
     // final norm

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 #include "llama-memory-hybrid-idx.h"
 
 // GLM5-Next (GLM-5.3-Flash): hybrid KDA (linear) + nope MLA with a k-pool DSA indexer,
@@ -499,6 +500,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_hc_post(
     GGML_ASSERT(x->ne[0] == n_embd);
     GGML_ASSERT(residual->ne[1] == hparams.dsv4_hc_mult);
 
+    x = optiq_cut::from_env().observe_hc(ctx0, gf, x, residual, comb, il,
+        [&](ggml_tensor * t, const char * name, int layer) { cb(t, name, layer); });
     if (cparams.fused_dsv4_hc_post) {
         ggml_tensor * result = ggml_dsv4_hc_post(ctx0, x, residual, post, comb);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, result, il});
@@ -662,6 +665,8 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
 llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
 
+    const optiq_cut cut = optiq_cut::from_env();
+    if (cut.first > 0) throw std::runtime_error("glm5-next OptiQ requires prefix replay for shared indexer selections");
     ggml_tensor * cur;
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
@@ -692,10 +697,11 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inpL = ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens);
     inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_tokens, 1);
     cb(inpL, "hc_init", -1);
+    inpL = cut.enter(ctx0, inpL);
 
     ggml_tensor * prev_sel = nullptr;
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         const auto & layer = model.layers[il];
 
         ggml_tensor * residual = inpL;
@@ -763,6 +769,8 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
     }
+
+    if (cut.leave(gf, res, inpL)) return;
 
     // narrow to the output tokens, then collapse the streams
     // Unmasked nextn embeddings need all rows.

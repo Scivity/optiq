@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 void llama_model_nemotron::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
@@ -51,6 +52,7 @@ std::unique_ptr<llm_graph_context> llama_model_nemotron::build_arch_graph(const 
 }
 
 llama_model_nemotron::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -59,7 +61,7 @@ llama_model_nemotron::graph::graph(const llm_graph_params & params) : llm_graph_
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = cut.enter(ctx0, build_inp_embd(model.tok_embd));
 
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
@@ -68,7 +70,7 @@ llama_model_nemotron::graph::graph(const llm_graph_params & params) : llm_graph_
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -125,6 +127,7 @@ llama_model_nemotron::graph::graph(const llm_graph_params & params) : llm_graph_
         // input for next layer
         inpL = cur;
     }
+    if (cut.leave(gf, res, inpL)) return;
     cur = inpL;
 
     cur = build_norm(cur,

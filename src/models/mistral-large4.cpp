@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-dsa.h"
@@ -163,6 +164,8 @@ std::unique_ptr<llm_graph_context> llama_model_mistral_large4::build_arch_graph(
 
 llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
     llm_graph_context(params) {
+    const optiq_cut cut = optiq_cut::from_env();
+    if (cut.first > 0) throw std::runtime_error("mistral-large4 OptiQ requires prefix replay for shared KV and indexer top-k");
     GGML_ASSERT(hparams.is_mla());
 
     const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
@@ -183,7 +186,7 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inpL;
 
     // {n_embd, n_tokens}
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = cut.enter(ctx0, build_inp_embd(model.tok_embd));
 
     ggml_tensor * inp_pos = build_inp_pos();
 
@@ -215,7 +218,7 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
     // DSpark reads last hidden state of all tokens, select output rows after the last layer
     const bool extract_last = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         const auto & layer = model.layers[il];
 
         res->t_layer_inp[il] = inpL;
@@ -441,6 +444,8 @@ llama_model_mistral_large4::graph::graph(const llm_graph_params & params) :
 
         inpL = cur;
     }
+
+    if (cut.leave(gf, res, inpL)) return;
 
     if (extract_last) {
         res->t_layer_inp[n_layer] = inpL;
