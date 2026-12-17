@@ -242,6 +242,11 @@ if (LLAMA_BUILD_COMMON)
     add_subdirectory(common)
 endif()
 
+option(LLAMA_OPTIQ_TESTS "llama: register standalone OptiQ regression tests" OFF)
+if (LLAMA_OPTIQ_TESTS)
+    enable_testing()
+endif()
+
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TESTS AND NOT CMAKE_JS_VERSION)
     include(CTest)
     add_subdirectory(tests)

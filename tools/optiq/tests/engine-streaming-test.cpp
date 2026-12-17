@@ -18,10 +18,10 @@ static void check(bool ok, const char * message) { if (!ok) throw std::runtime_e
 static bool near(double a, double b, double rel = 2e-4, double abs = 2e-7) {
     return std::fabs(a - b) <= abs + rel * std::max(std::fabs(a), std::fabs(b));
 }
-static std::vector<uint8_t> quantize(const std::vector<float> & x, int R, int n, ggml_type qt) {
+static std::vector<uint8_t> quantize(const std::vector<float> & x, int R, int n, ggml_type qt, const float * imatrix = nullptr) {
     ggml_quantize_init(qt);
     std::vector<uint8_t> q(ggml_row_size(qt, n) * R);
-    ggml_quantize_chunk(qt, x.data(), q.data(), 0, R, n, nullptr);
+    ggml_quantize_chunk(qt, x.data(), q.data(), 0, R, n, imatrix);
     return q;
 }
 static std::vector<float> error(const std::vector<uint8_t> & q, const std::vector<float> & x, ggml_type qt) {
@@ -47,6 +47,229 @@ static void gemm_test(std::mt19937 & rng) {
     }
     check(worst < 2e-6, "streamed GEMM differs from CPU reference");
     printf("GEMM: nonaligned width, three tiles, partial last tile, weights; max error %.3g\n", worst);
+}
+
+// J measures local error on Aq against RMS(c W Av): changing Aq must not rescale
+// the reference bound when Ad = Aq - Av reconstructs the same vanilla input.
+static void pull_threshold_test() {
+    std::mt19937 rng(8421);
+    const int n = 256, R = 4, T = 1301;
+    std::normal_distribution<float> normal(0, 0.15f);
+    std::vector<float> base(size_t(T) * n), A(base.size()), x(R * n), start_x(R * n), c(T);
+    std::vector<uint16_t> Ad(base.size());
+    for (auto & v : base) v = float(int(rng() % 33) - 16) / 32; // dyadic values: every scaled delta is exactly bf16
+    for (auto & v : x) v = normal(rng);
+    for (int r = 0; r < R; ++r) for (int k = 0; k < n; ++k) start_x[r * n + k] = x[r * n + k] * (1.15f + 0.1f * r);
+    for (int t = 0; t < T; ++t) c[t] = 0.5f + float(t % 11) / 16;
+    const auto start = quantize(start_x, R, n, GGML_TYPE_Q4_K);
+    const auto initial_error = error(start, x, GGML_TYPE_Q4_K);
+    const void * starts[] = {start.data()};
+    std::vector<double> sigma(R), initial_max(R);
+    for (int r = 0; r < R; ++r) {
+        double sum2 = 0, mx = 0;
+        for (int t = 0; t < T; ++t) {
+            double y = 0, d = 0;
+            for (int k = 0; k < n; ++k) {
+                y += double(base[size_t(t) * n + k]) * x[r * n + k];
+                d += double(base[size_t(t) * n + k]) * initial_error[r * n + k];
+            }
+            y *= c[t]; sum2 += y * y; mx = std::max(mx, std::fabs(d * c[t]));
+        }
+        sigma[r] = std::sqrt(sum2 / T);
+        initial_max[r] = mx;
+    }
+    setenv("OPTIQ_SHRINK", "never", 1);
+    for (int mode : {0, 1}) for (float alpha : {0.5f, 1.0f, 1.5f, 2.0f}) {
+        setenv("OPTIQ_STREAM", mode ? "1" : "0", 1);
+        for (size_t i = 0; i < A.size(); ++i) {
+            A[i] = alpha * base[i];
+            const float delta = (alpha - 1) * base[i];
+            uint32_t bits; std::memcpy(&bits, &delta, sizeof(bits)); Ad[i] = uint16_t(bits >> 16);
+        }
+        optiq_slice sl{};
+        sl.A = A.data(); sl.Ad = Ad.data(); sl.T = T; sl.n = n; sl.nrow = R;
+        sl.x = x.data(); sl.c = c.data(); sl.type = OQ_Q4_K; sl.starts = starts; sl.n_starts = 1;
+        std::vector<uint8_t> q(start.size()); optiq_report report{};
+        check(optiq_engine_run(&sl, q.data(), &report) == 0, "pull threshold run failed");
+        int64_t expected_start_broken = 0;
+        for (int r = 0; r < R; ++r) expected_start_broken += alpha * initial_max[r] > sigma[r];
+        check(report.start_broken == expected_start_broken, "initial local errors were not compared with the vanilla RMS under input scaling");
+        const auto e = error(q, x, GGML_TYPE_Q4_K);
+        double dmax = 0; int64_t broken = 0;
+        for (int r = 0; r < R; ++r) {
+            double mx = 0;
+            for (int t = 0; t < T; ++t) {
+                double d = 0;
+                for (int k = 0; k < n; ++k) d += double(A[size_t(t) * n + k]) * e[r * n + k];
+                mx = std::max(mx, std::fabs(d * c[t]));
+            }
+            dmax = std::max(dmax, mx / sigma[r]);
+            broken += mx > sigma[r];
+        }
+        check(near(report.dmax, dmax), "pull tail ratio differs from local error / vanilla RMS on CPU");
+        check(report.end_broken == broken, "pull final broken-row count differs from the vanilla-bound CPU reference");
+        optiq_engine_release(); optiq_engine_trim();
+    }
+    puts("pull J: fixed vanilla RMS and local errors agree with CPU at input scales 0.5/1/1.5/2, resident and streamed");
+}
+
+// Fixed starts isolate the target geometry: no candidate can move, and the CPU
+// reference independently constructs the projected, clipped pull on complete heads.
+static void ray_pull_test(int head = 2, bool partial = false, int ngroups = 2, bool clipped = false) {
+    const int n = 256, R = ngroups * head, T = 1301;
+    std::vector<float> weights(R * n, 0), x, A(size_t(T) * n, 0), delta(A.size(), 0), sigma(R);
+    for (int r = 0; r < R; ++r) weights[r * n + r] = 1;
+    const auto start = quantize(weights, R, n, GGML_TYPE_Q4_K);
+    x.resize(R * n); ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(start.data(), x.data(), x.size());
+    std::vector<uint16_t> Ad(A.size());
+    std::vector<float> coeff(T);
+    std::vector<uint8_t> first(T);
+    for (int t = 0; t < T; ++t) { coeff[t] = t % 2 ? 0.5f : 1.f; first[t] = t % 127 == 0; }
+    const uint8_t groups[] = {1, 0}; // query is normalized, gate/V keeps the original target
+    setenv("OPTIQ_MAXMOVES", "0", 1); setenv("OPTIQ_SHRINK", "never", 1);
+    for (bool radial_only : {true, false}) {
+        for (int t = 0; t < T; ++t) for (int r = 0; r < R; ++r) {
+            float q = 110, v = 100;
+            if (!radial_only) switch ((t + r / head) % 4) {
+                case 0: q = r % head ? 99 : 101; break;
+                case 1: q = 1; v = -1; break;                 // nonpositive correlation: original target
+                case 2: q = 0.125f; v = 0; break;            // zero norm: original target
+                default: break;
+            }
+            if (clipped && !radial_only) {
+                const float offsets[] = {4, 1, -1, -4};
+                q = 100 + offsets[r % 4]; v = 100;
+            }
+            A[size_t(t) * n + r] = q;
+            delta[size_t(t) * n + r] = q - v;
+        }
+        for (size_t i = 0; i < Ad.size(); ++i) {
+            uint32_t bits; std::memcpy(&bits, &delta[i], 4); Ad[i] = uint16_t(bits >> 16);
+            bits = uint32_t(Ad[i]) << 16; std::memcpy(&delta[i], &bits, 4);
+        }
+        std::vector<double> q0(R * T), u(R * T), sums(R);
+        for (int r = 0; r < R; ++r) for (int t = 0; t < T; ++t) {
+            double q = 0, d = 0;
+            for (int k = 0; k < n; ++k) { q += double(A[size_t(t) * n + k]) * x[r * n + k]; d += double(delta[size_t(t) * n + k]) * x[r * n + k]; }
+            q0[r * T + t] = q; u[r * T + t] = d; sums[r] += (q - d) * (q - d);
+        }
+        for (int r = 0; r < R; ++r) sigma[r] = std::sqrt(sums[r] / T);
+        if (clipped) {
+            const float bounds[] = {3, 2, 2, 10};
+            for (int r = 0; r < R; ++r) sigma[r] = bounds[r % 4];
+        }
+        double expected = 0;
+        bool repeated = false, removed = false;
+        for (int h = 0; h < R; h += head) for (int t = 0; t < T; ++t) {
+            std::vector<uint8_t> keep(head, !(clipped && first[t]));
+            double alpha = 1;
+            const float c = clipped ? coeff[t] : 1.f;
+            for (int pass = 0; pass <= head; ++pass) {
+                double dot = 0, norm = 0;
+                for (int k = 0; k < head; ++k) if (keep[k]) {
+                    const int r = h + k;
+                    const double q = q0[r * T + t], v = q - u[r * T + t]; dot += q * v; norm += v * v;
+                }
+                alpha = (!partial || groups[h / head]) && norm > head * 1e-6 && dot > 0 ? dot / norm : 1;
+                bool changed = false;
+                for (int k = 0; k < head; ++k) if (keep[k]) {
+                    const int r = h + k;
+                    const double target = c * (q0[r * T + t] - alpha * (q0[r * T + t] - u[r * T + t]));
+                    if (std::fabs(target) > sigma[r]) { keep[k] = 0; changed = true; removed = true; repeated |= pass > 0; }
+                }
+                if (!changed) break;
+            }
+            double radial = 0;
+            for (int r = h; r < h + head; ++r) {
+                const double v = q0[r * T + t] - u[r * T + t];
+                const double target = keep[r - h] ? c * (q0[r * T + t] - alpha * v) : 0;
+                radial += v * target;
+                expected += target * target / T;
+            }
+            if (clipped) check(std::fabs(radial) < 1e-5, "masked CPU target is not orthogonal to the reference");
+        }
+        if (clipped && !radial_only) check(removed && repeated, "ray test failed to exercise iterative clipping");
+        for (int mode : {0, 1}) for (bool sharded : {false, true}) {
+            setenv("OPTIQ_STREAM", mode ? "1" : "0", 1);
+            if (mode && head == 128) setenv("OPTIQ_VRAM_MB", "44", 1); // row capacity is smaller than a head
+            else unsetenv("OPTIQ_VRAM_MB");
+            double k2 = 0;
+            for (int r0 = 0; r0 < R; r0 += sharded ? head : R) {
+                const int rows = sharded ? head : R;
+                const void * part_start[] = {start.data() + ggml_row_size(GGML_TYPE_Q4_K, n) * r0};
+                optiq_slice sl{}; sl.A = A.data(); sl.Ad = Ad.data(); sl.T = T; sl.n = n; sl.nrow = rows;
+                sl.x = x.data() + r0 * n; sl.starts = part_start; sl.n_starts = 1; sl.type = OQ_Q4_K;
+                sl.pull_head = head; sl.pull_rms_eps = 1e-6f;
+                sl.pull_groups = partial ? groups + r0 / head : nullptr;
+                if (clipped) { sl.t = sigma.data() + r0; sl.c = coeff.data(); sl.first = first.data(); }
+                std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_Q4_K, n) * rows); optiq_report report{};
+                check(optiq_engine_run(&sl, q.data(), &report) == 0, "ray pull run failed");
+                check(std::equal(q.begin(), q.end(), (const uint8_t *) part_start[0]), "fixed-start ray test moved a weight");
+                check(report.start_broken == 0 && report.end_broken == 0, "ray pull changed the local tail criterion");
+                k2 += report.k2; optiq_engine_release(); optiq_engine_trim();
+            }
+            check(near(k2, expected, 2e-4, 2e-7), "ray pull differs from CPU projected/clipped target");
+            if (radial_only && !partial) check(k2 < 1e-7, "radial upstream drift was not removed");
+            if (radial_only && partial) check(k2 > 1, "unnormalized gate/V incorrectly lost its radial pull");
+        }
+    }
+    unsetenv("OPTIQ_MAXMOVES"); unsetenv("OPTIQ_VRAM_MB");
+    printf("ray pull head=%d masked=%d: radial invariance, angular target, fallback, complete-head shards, resident/streamed CPU reference OK\n", head, partial);
+}
+
+// BOS exclusion must retain the full vanilla statistics and then fit quantization alone
+// at sequence starts, with sparse routing and tile boundaries handled in member-local coordinates.
+static void group_bos_test() {
+    std::mt19937 rng(1741);
+    const int n = 33, R = 5, T = 19871, seq = 512;
+    std::normal_distribution<float> normal(0, 0.2f);
+    std::vector<float> A(size_t(T) * n), W(R * n), Q(R * n), c(T);
+    for (auto & v : A) v = normal(rng);
+    for (auto & v : W) v = normal(rng);
+    for (auto & v : Q) v = normal(rng);
+    for (auto & v : c) v = normal(rng);
+    for (bool routed : {false, true}) for (bool weighted : {false, true}) {
+        const int TA = routed ? 30011 : T;
+        std::vector<int32_t> tok(T), btok;
+        std::vector<int64_t> first;
+        std::vector<float> BA, bc;
+        for (int t = 0; t < T; ++t) {
+            tok[t] = routed ? (t * 7) % TA : t;
+            if (tok[t] % seq == 0) {
+                first.push_back(t); btok.push_back(tok[t]); bc.push_back(c[t]);
+                BA.insert(BA.end(), A.begin() + size_t(t) * n, A.begin() + size_t(t + 1) * n);
+            }
+        }
+        const float * coeff = weighted ? c.data() : nullptr;
+        const int32_t * tokens = routed ? tok.data() : nullptr;
+        auto make_group = [&]() {
+            return std::unique_ptr<optiq_group, decltype(&optiq_group_free)>(optiq_group_create(0, R, TA), optiq_group_free);
+        };
+        auto g = make_group(), legacy = make_group();
+        check(bool(g) && bool(legacy), "BOS group allocation failed");
+        check(optiq_group_add(g.get(), A.data(), T, n, W.data(), R, coeff, tokens, -1) == 0, "BOS vanilla init failed");
+        check(optiq_group_clear_first(g.get(), seq) == 0, "BOS clear failed");
+        check(optiq_group_add_start(g.get(), A.data(), T, n, Q.data(), R, coeff, tokens, W.data(), first.data(), first.size()) == 0, "BOS fused init failed");
+        check(optiq_group_add(legacy.get(), A.data(), T, n, W.data(), R, coeff, tokens, -1) == 0, "BOS legacy vanilla failed");
+        check(optiq_group_add(legacy.get(), BA.data(), first.size(), n, W.data(), R, weighted ? bc.data() : nullptr, btok.data(), 1) == 0, "BOS legacy exclusion failed");
+        check(optiq_group_add(legacy.get(), A.data(), T, n, Q.data(), R, coeff, tokens, 1) == 0, "BOS legacy quantized failed");
+        check(optiq_group_add(legacy.get(), BA.data(), first.size(), n, W.data(), R, weighted ? bc.data() : nullptr, btok.data(), -1) == 0, "BOS legacy correction failed");
+        std::vector<double> sum(R), mx(R), oldsum(R), oldmx(R);
+        check(optiq_group_row_stats(g.get(), sum.data(), mx.data()) == 0, "BOS stats failed");
+        check(optiq_group_row_stats(legacy.get(), oldsum.data(), oldmx.data()) == 0, "BOS legacy stats failed");
+        for (int r = 0; r < R; ++r) {
+            double s2 = 0, maxabs = 0;
+            for (int t = 0; t < T; ++t) {
+                double value = 0;
+                for (int k = 0; k < n; ++k) value += double(A[size_t(t) * n + k]) * (double(Q[r * n + k]) - W[r * n + k]);
+                if (weighted) value *= c[t];
+                s2 += value * value; maxabs = std::max(maxabs, std::fabs(value));
+            }
+            check(near(sum[r], s2) && near(mx[r], maxabs), "BOS result differs from CPU reference");
+            check(near(sum[r], oldsum[r]) && near(mx[r], oldmx[r]), "BOS result differs from separate correction");
+        }
+    }
+    puts("BOS: sparse and identity routing, optional weights, multiple tiles, CPU and legacy references OK");
 }
 
 static void slice_test(std::mt19937 & rng, int n, int T, ggml_type qt, int oq, bool broken, bool shrink, int R = 4, bool limited = false) {
@@ -243,6 +466,68 @@ static void search_test(std::mt19937 & rng, int n, int T, int R, ggml_type qt, i
            (long long) report[1].start_broken, (long long) report[1].end_broken, report[0].k2, report[1].k2, differing, q[0].size(), seconds[0] / std::max(seconds[1], 1e-9));
 }
 
+// Validate every IQ representation on the production search path against a
+// direct CPU reconstruction. Mixed zero/broken rows exercise sparse row maps;
+// the group case also checks that replacing a member leaves the right output.
+static void iq_search_test() {
+    const ggml_type qt[] = {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS};
+    const int oq[] = {OQ_IQ2_XXS, OQ_IQ2_XS, OQ_IQ2_S, OQ_IQ3_XXS, OQ_IQ3_S, OQ_IQ4_NL, OQ_IQ4_XS};
+    for (int f = 0; f < 7; ++f) for (bool group : {false, true}) for (int mode : {0, 1}) {
+        std::mt19937 rng(17381);
+        const int n = 256, R = 9, T = 193, TA = group ? 311 : T;
+        std::normal_distribution<float> normal(0, 0.1f);
+        std::vector<float> A(size_t(T) * n), x(R * n), c(T), target(R), imatrix(n, 1.f);
+        for (auto & value : A) value = normal(rng);
+        for (int r = 0; r < R; ++r) {
+            target[r] = r % 3 ? 0.02f : 100.f;
+            for (int k = 0; k < n; ++k) x[r * n + k] = r % 3 ? normal(rng) : 0.f;
+        }
+        auto start_x = x;
+        std::fill(start_x.begin() + 4 * n, start_x.begin() + 5 * n, 0.f);
+        const auto start = quantize(start_x, R, n, qt[f], imatrix.data());
+        const auto initial = error(start, x, qt[f]);
+        const void * starts[] = {start.data()};
+        std::vector<int32_t> tok(T);
+        for (int t = 0; t < T; ++t) { c[t] = 0.25f + float(t % 13) / 13; tok[t] = group ? (t * 7) % TA : t; }
+        setenv("OPTIQ_STREAM", mode ? "1" : "0", 1);
+        setenv("OPTIQ_MAXMOVES", "8", 1); setenv("OPTIQ_SHRINK", "never", 1);
+        // One representative case exercises exact shortlist evaluation too.
+        const bool exact = f == 4 && group && mode;
+        if (exact) setenv("OPTIQ_J_EXACT", "1", 1); else unsetenv("OPTIQ_J_EXACT");
+        std::unique_ptr<optiq_group, decltype(&optiq_group_free)> g(
+            group ? optiq_group_create(0, R, TA) : nullptr, optiq_group_free);
+        if (group) {
+            check(bool(g), "IQ group allocation failed");
+            check(optiq_group_add(g.get(), A.data(), T, n, initial.data(), R, c.data(), tok.data(), 1) == 0, "IQ group start failed");
+        }
+        optiq_slice sl{};
+        sl.group = g.get(); sl.tok = group ? tok.data() : nullptr;
+        sl.A = A.data(); sl.x = x.data(); sl.c = c.data(); sl.T = T; sl.n = n; sl.nrow = R;
+        sl.t = target.data(); sl.starts = starts; sl.n_starts = 1; sl.type = oq[f];
+        std::vector<uint8_t> q(start.size()); optiq_report rep{};
+        check(optiq_engine_run(&sl, q.data(), &rep) == 0, "IQ search failed");
+        check(rep.start_broken > 0 && rep.start_broken < R && rep.j_model_rows > 0, "IQ fixture did not exercise sparse J search");
+        const auto e = error(q, x, qt[f]);
+        double k2 = 0, dmax = 0; int64_t broken = 0;
+        std::vector<double> sums(R), maxima(R);
+        if (group) check(optiq_group_row_stats(g.get(), sums.data(), maxima.data()) == 0, "IQ group stats failed");
+        for (int r = 0; r < R; ++r) {
+            double sum = 0, mx = 0;
+            for (int t = 0; t < T; ++t) {
+                double d = 0;
+                for (int k = 0; k < n; ++k) d += double(A[size_t(t) * n + k]) * e[r * n + k];
+                d *= c[t]; sum += d * d; mx = std::max(mx, std::fabs(d));
+            }
+            k2 += sum / TA; dmax = std::max(dmax, mx / target[r]); broken += mx > target[r];
+            if (group) check(near(sums[r], sum) && near(maxima[r], mx), "IQ member replacement differs from CPU output");
+        }
+        check(near(rep.k2, k2) && near(rep.dmax, dmax) && rep.end_broken == broken, "IQ report differs from CPU reconstruction");
+        optiq_engine_release(); optiq_engine_trim();
+        printf("IQ search: %s group=%d streamed=%d exact=%d, CPU energy/tail/group output OK\n", ggml_type_name(qt[f]), group, mode, exact);
+    }
+    unsetenv("OPTIQ_J_EXACT"); unsetenv("OPTIQ_MAXMOVES"); unsetenv("OPTIQ_STREAM");
+}
+
 // A call that fails for want of device memory is run again with half of the workspace; the rows it makes are the same.
 static void retry_test(std::mt19937 & rng) {
     setenv("OPTIQ_TEST_OOM_ATTEMPTS", "2", 1);
@@ -276,6 +561,15 @@ int main() {
         setenv("OPTIQ_TILE_MB", "1", 1); setenv("OPTIQ_RAM_MB", "0", 1); setenv("OPTIQ_CHECK", "1", 1);
         std::mt19937 rng(1259);
         gemm_test(rng);
+        pull_threshold_test();
+        iq_search_test();
+        ray_pull_test();
+        ray_pull_test(128);
+        ray_pull_test(2, true);
+        ray_pull_test(128, true);
+        ray_pull_test(256, false, 1);
+        ray_pull_test(4, false, 1, true);
+        group_bos_test();
         slice_test(rng, 512, 2479, GGML_TYPE_Q4_K, OQ_Q4_K, false, false);
         slice_test(rng, 512, 2479, GGML_TYPE_Q2_K, OQ_Q2_K, true, false);
         slice_test(rng, 1024, 613, GGML_TYPE_Q4_K, OQ_Q4_K, false, true);
@@ -286,13 +580,7 @@ int main() {
         search_test(rng, 512, 30000, 4, GGML_TYPE_Q2_K, OQ_Q2_K, false, 0.4f);       // few rows over many tokens, like a member of the MoE group
         if (getenv("OPTIQ_BENCH_SEARCH"))                                           // the size of a member of the MoE group (slow on a small GPU)
             for (float tt : {0.4f, 0.06f}) search_test(rng, 2048, 100000, 256, GGML_TYPE_Q2_K, OQ_Q2_K, false, tt, 3);
-        {   // the descent of a row of 8192 weights needs more than 48 KB of shared memory per block (not every GPU has it)
-            int dev = 0, optin = 0;
-            cudaGetDevice(&dev);
-            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-            if (optin >= 64 * 1024) slice_test(rng, 8192, 259, GGML_TYPE_Q8_0, OQ_Q8_0, false, false);
-            else printf("slice n=8192: skipped, this GPU has %d KB of shared memory per block\n", optin / 1024);
-        }
+        slice_test(rng, 8192, 259, GGML_TYPE_Q8_0, OQ_Q8_0, false, false);
         slice_test(rng, 256, 10001, GGML_TYPE_Q4_K, OQ_Q4_K, false, false, 64, true);
         group_test(rng);
         concurrent_test(rng);
