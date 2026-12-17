@@ -2,9 +2,11 @@
 if (GGML_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    add_library(optiq-engine STATIC optiq-engine.cu)
+    add_library(optiq-engine STATIC optiq-engine.cu optiq-iqtables.cpp)
     set_target_properties(optiq-engine PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" POSITION_INDEPENDENT_CODE ON)
     target_include_directories(optiq-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(optiq-engine PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)      # ggml-common.h: the grids of the I-quants
+    target_compile_features(optiq-engine PRIVATE cxx_std_17)
     # every host thread has its own default stream: workers driving one device overlap
     target_compile_options(optiq-engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:--resource-usage> "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--default-stream per-thread>")
     target_link_libraries(optiq-engine PUBLIC CUDA::cudart CUDA::cublas)
@@ -31,8 +33,8 @@ if (GGML_CUDA)
 endif()
 
 # host check of the block layouts of optiq-fmt.h against ggml
-add_executable(optiq-fmt-test optiq-fmt-test.cpp)
-target_include_directories(optiq-fmt-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_executable(optiq-fmt-test optiq-fmt-test.cpp optiq-iqtables.cpp)
+target_include_directories(optiq-fmt-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
 target_link_libraries(optiq-fmt-test PRIVATE ggml ggml-base)
 target_compile_features(optiq-fmt-test PRIVATE cxx_std_17)
 

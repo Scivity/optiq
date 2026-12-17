@@ -12,7 +12,14 @@
 //   Q5_K   32  0..31    0     0..63  (0)        0..63      yes
 //   Q6_K   16  0..63    32    0..255 (128)      -          no
 //
-// oq_unpack / oq_pack convert one block of ggml (block_q2_K ... block_q6_K, bit for bit) to and from that form; the
+// the I-quants with a table of values: the code is an index into a table of 16 values and the weight is d (ls - offs) T[q]
+//
+//   IQ4_NL 32  0..15    -     1 (the constant)  -          no      T = kvalues_iq4nl (OQ_IQ4NL_VALUES)
+//   IQ4_XS 32  0..15    -     0..63  (32)       -          no      one fp16 d per block of 256
+//
+// (oq_fmt.lut = 1: the value of a code is T[q] and not q - offq; the step from a code to the next is T[q + 1] - T[q])
+//
+// oq_unpack / oq_pack convert supported K, legacy and IQ ggml blocks to/from the engine fields; the
 // layouts follow dequantize_row_* of ggml-quants.c. d and dmin are the fp16 bit patterns.
 
 #include <stdint.h>
@@ -23,27 +30,54 @@
 #define OQ_HD
 #endif
 
-enum { OQ_Q2_K = 2, OQ_Q3_K = 3, OQ_Q4_K = 4, OQ_Q5_K = 5, OQ_Q6_K = 6, OQ_Q4_0 = 10, OQ_Q4_1 = 11, OQ_Q5_0 = 12, OQ_Q5_1 = 13, OQ_Q8_0 = 14 };
+enum { OQ_Q2_K = 2, OQ_Q3_K = 3, OQ_Q4_K = 4, OQ_Q5_K = 5, OQ_Q6_K = 6, OQ_Q4_0 = 10, OQ_Q4_1 = 11, OQ_Q5_0 = 12, OQ_Q5_1 = 13, OQ_Q8_0 = 14,
+       OQ_IQ2_XXS = 16, OQ_IQ2_XS = 17, OQ_IQ3_XXS = 18, OQ_IQ4_NL = 20, OQ_IQ3_S = 21, OQ_IQ2_S = 22, OQ_IQ4_XS = 23 };
+
+// the values of the 16 codes of IQ4_NL and IQ4_XS (kvalues_iq4nl of ggml)
+#define OQ_IQ4NL_VALUES -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+static constexpr int8_t oq_iq4nl_values[16] = { OQ_IQ4NL_VALUES };
 
 typedef struct {
     int type, SB, sbs, nsbb, nmax, offq, offs, lsmax, lmmax, has_min, blk_bytes;
-    int qk;      // weights per block of the fp16 scale: 256 (K types), 32 (the legacy types)
+    int qk;      // weights per fp16 scale: 256 for K/grid IQ/IQ4_XS; 32 for legacy/IQ4_NL
     int nols;    // 1: no multipliers to move (the legacy types have one scale per block of 32 and nothing between scale and code)
+    int lut;     // 1: the value of a code is the entry of a table (IQ4_NL, IQ4_XS), not q - offq
+    int grid;    // 1: a grid I-quant (optiq-iqgrid.h): q is bit 7 the sign and bits 0..6 the magnitude, the weights of a unit come from a codebook
+    int gw;      // the width of an entry of the grid: 8 or 4 weights
+    int parity;  // 1: the signs of a unit of 8 have an even number of minus signs (7 of the 8 bits are stored)
+    float gscale;   // grid types: the factor of the magnitude that the engine's multiplier ls = 2 s + 1 leaves out
 } oq_fmt;
+
+// the value of code q of the format (the factor of d (ls - offs)); host side, the engine has its own on the device
+static inline float oq_value(const oq_fmt & F, int q) {
+    if (F.grid) return ((q & 0x80) ? -1.0f : 1.0f) * (float) (q & 0x7F) * F.gscale;
+    return F.lut ? (float) oq_iq4nl_values[q] : (float) (q - F.offq);
+}
+
+#include "optiq-iqgrid.h"
 
 static inline oq_fmt oq_fmt_of(int type) {
     switch (type) {
-        case OQ_Q2_K: return { OQ_Q2_K, 16, 4, 16, 3,  0, 0,   15, 15, 1, 84,  256, 0 };
-        case OQ_Q3_K: return { OQ_Q3_K, 16, 4, 16, 7,  4, 32,  63, 0,  0, 110, 256, 0 };
-        case OQ_Q5_K: return { OQ_Q5_K, 32, 5, 8,  31, 0, 0,   63, 63, 1, 176, 256, 0 };
-        case OQ_Q6_K: return { OQ_Q6_K, 16, 4, 16, 63, 32, 128, 255, 0, 0, 210, 256, 0 };
+        case OQ_Q2_K: return { OQ_Q2_K, 16, 4, 16, 3,  0, 0,   15, 15, 1, 84,  256, 0, 0 };
+        case OQ_Q3_K: return { OQ_Q3_K, 16, 4, 16, 7,  4, 32,  63, 0,  0, 110, 256, 0, 0 };
+        case OQ_Q5_K: return { OQ_Q5_K, 32, 5, 8,  31, 0, 0,   63, 63, 1, 176, 256, 0, 0 };
+        case OQ_Q6_K: return { OQ_Q6_K, 16, 4, 16, 63, 32, 128, 255, 0, 0, 210, 256, 0, 0 };
         // w = d (q - offq) [- dmin lm with lm = 1] per block of 32: the multiplier ls is the constant 1
-        case OQ_Q4_0: return { OQ_Q4_0, 32, 5, 1,  15, 8,  0,   1, 0, 0, 18,  32, 1 };
-        case OQ_Q4_1: return { OQ_Q4_1, 32, 5, 1,  15, 0,  0,   1, 1, 1, 20,  32, 1 };
-        case OQ_Q5_0: return { OQ_Q5_0, 32, 5, 1,  31, 16, 0,   1, 0, 0, 22,  32, 1 };
-        case OQ_Q5_1: return { OQ_Q5_1, 32, 5, 1,  31, 0,  0,   1, 1, 1, 24,  32, 1 };
-        case OQ_Q8_0: return { OQ_Q8_0, 32, 5, 1,  255, 128, 0, 1, 0, 0, 34,  32, 1 };      // the int8 code stored as q + 128
-        default:      return { OQ_Q4_K, 32, 5, 8,  15, 0, 0,   63, 63, 1, 144, 256, 0 };
+        case OQ_Q4_0: return { OQ_Q4_0, 32, 5, 1,  15, 8,  0,   1, 0, 0, 18,  32, 1, 0 };
+        case OQ_Q4_1: return { OQ_Q4_1, 32, 5, 1,  15, 0,  0,   1, 1, 1, 20,  32, 1, 0 };
+        case OQ_Q5_0: return { OQ_Q5_0, 32, 5, 1,  31, 16, 0,   1, 0, 0, 22,  32, 1, 0 };
+        case OQ_Q5_1: return { OQ_Q5_1, 32, 5, 1,  31, 0,  0,   1, 1, 1, 24,  32, 1, 0 };
+        case OQ_Q8_0: return { OQ_Q8_0, 32, 5, 1,  255, 128, 0, 1, 0, 0, 34,  32, 1, 0 };      // the int8 code stored as q + 128
+        // a table of 16 values: w = d (ls - offs) T[q]; IQ4_NL has the scale of a block of 32 only, IQ4_XS a 6-bit multiplier per 32 and the fp16 d of 256
+        case OQ_IQ4_NL: return { OQ_IQ4_NL, 32, 5, 1, 15, 0, 0,  1, 0, 0, 18,  32,  1, 1 };
+        case OQ_IQ4_XS: return { OQ_IQ4_XS, 32, 5, 8, 15, 0, 32, 63, 0, 0, 136, 256, 0, 1 };
+        // the grid types: ls = 2 s + 1 (1..31, odd), w = d ls gscale sign magnitude; the last four fields are grid, gw, parity, gscale
+        case OQ_IQ2_XXS: return { OQ_IQ2_XXS, 32, 5, 8,  127, 0, 0, 31, 0, 0, 66,  256, 0, 0, 1, 8, 1, 0.125f };
+        case OQ_IQ2_XS:  return { OQ_IQ2_XS,  16, 4, 16, 127, 0, 0, 31, 0, 0, 74,  256, 0, 0, 1, 8, 1, 0.125f };
+        case OQ_IQ2_S:   return { OQ_IQ2_S,   16, 4, 16, 127, 0, 0, 31, 0, 0, 82,  256, 0, 0, 1, 8, 0, 0.125f };
+        case OQ_IQ3_XXS: return { OQ_IQ3_XXS, 32, 5, 8,  127, 0, 0, 31, 0, 0, 98,  256, 0, 0, 1, 4, 1, 0.25f };
+        case OQ_IQ3_S:   return { OQ_IQ3_S,   32, 5, 8,  127, 0, 0, 31, 0, 0, 110, 256, 0, 0, 1, 4, 0, 1.0f };
+        default:      return { OQ_Q4_K, 32, 5, 8,  15, 0, 0,   63, 63, 1, 144, 256, 0, 0 };
     }
 }
 
@@ -92,6 +126,25 @@ OQ_HD static inline void oq_unpack(int type, const uint8_t * b, uint8_t * q, uin
             for (int j = 0; j < 16; ++j) {
                 q[j]      = (uint8_t) ((qs[j] & 0xF) | (five ? (((hb >> j) & 1) << 4) : 0));
                 q[j + 16] = (uint8_t) ((qs[j] >> 4)  | (five ? (((hb >> (j + 16)) & 1) << 4) : 0));
+            }
+        } break;
+        case OQ_IQ2_XXS: oq_grid_unpack<OQ_IQ2_XXS>(b, q, ls, d); *dm = 0; for (int j = 0; j < 256 / oq_grid<OQ_IQ2_XXS>::SB; ++j) lm[j] = 0; break;
+        case OQ_IQ2_XS:  oq_grid_unpack<OQ_IQ2_XS>(b, q, ls, d);  *dm = 0; for (int j = 0; j < 256 / oq_grid<OQ_IQ2_XS>::SB; ++j) lm[j] = 0; break;
+        case OQ_IQ2_S:   oq_grid_unpack<OQ_IQ2_S>(b, q, ls, d);   *dm = 0; for (int j = 0; j < 256 / oq_grid<OQ_IQ2_S>::SB; ++j) lm[j] = 0; break;
+        case OQ_IQ3_XXS: oq_grid_unpack<OQ_IQ3_XXS>(b, q, ls, d); *dm = 0; for (int j = 0; j < 256 / oq_grid<OQ_IQ3_XXS>::SB; ++j) lm[j] = 0; break;
+        case OQ_IQ3_S:   oq_grid_unpack<OQ_IQ3_S>(b, q, ls, d);   *dm = 0; for (int j = 0; j < 256 / oq_grid<OQ_IQ3_S>::SB; ++j) lm[j] = 0; break;
+        case OQ_IQ4_NL: {                                  // d, then 16 bytes: the low nibble is the weight j, the high one j + 16
+            *d = oq_u16(b); *dm = 0; ls[0] = 1; lm[0] = 0;
+            for (int j = 0; j < 16; ++j) { q[j] = b[2 + j] & 0xF; q[j + 16] = b[2 + j] >> 4; }
+        } break;
+        case OQ_IQ4_XS: {                                  // d, scales_h (16 bits), scales_l (4 bytes), 128 bytes of nibbles
+            const uint32_t sh = oq_u16(b + 2);
+            const uint8_t * sl = b + 4, * qs = b + 8;
+            *d = oq_u16(b); *dm = 0;
+            for (int ib = 0; ib < 8; ++ib) {
+                ls[ib] = (uint8_t) (((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4));
+                lm[ib] = 0;
+                for (int j = 0; j < 16; ++j) { q[32 * ib + j] = qs[16 * ib + j] & 0xF; q[32 * ib + 16 + j] = qs[16 * ib + j] >> 4; }
             }
         } break;
         case OQ_Q2_K: {
@@ -169,6 +222,27 @@ OQ_HD static inline void oq_pack(int type, uint8_t * b, const uint8_t * q, const
                 if (five) hb |= (uint32_t) ((q[j] >> 4) & 1) << j | (uint32_t) ((q[j + 16] >> 4) & 1) << (j + 16);
             }
             if (five) { qh[0] = hb & 0xFF; qh[1] = (hb >> 8) & 0xFF; qh[2] = (hb >> 16) & 0xFF; qh[3] = (hb >> 24) & 0xFF; }
+        } break;
+        case OQ_IQ2_XXS: oq_grid_pack<OQ_IQ2_XXS>(b, q, ls, d); break;
+        case OQ_IQ2_XS:  oq_grid_pack<OQ_IQ2_XS>(b, q, ls, d);  break;
+        case OQ_IQ2_S:   oq_grid_pack<OQ_IQ2_S>(b, q, ls, d);   break;
+        case OQ_IQ3_XXS: oq_grid_pack<OQ_IQ3_XXS>(b, q, ls, d); break;
+        case OQ_IQ3_S:   oq_grid_pack<OQ_IQ3_S>(b, q, ls, d);   break;
+        case OQ_IQ4_NL: {
+            oq_put16(b, d);
+            for (int j = 0; j < 16; ++j) b[2 + j] = (uint8_t) ((q[j] & 0xF) | ((q[j + 16] & 0xF) << 4));
+        } break;
+        case OQ_IQ4_XS: {
+            oq_put16(b, d);
+            uint32_t sh = 0;
+            uint8_t * sl = b + 4, * qs = b + 8;
+            for (int i = 0; i < 4; ++i) sl[i] = 0;
+            for (int ib = 0; ib < 8; ++ib) {
+                sl[ib / 2] |= (uint8_t) ((ls[ib] & 0xF) << (4 * (ib % 2)));
+                sh |= (uint32_t) ((ls[ib] >> 4) & 3) << (2 * ib);
+                for (int j = 0; j < 16; ++j) qs[16 * ib + j] = (uint8_t) ((q[32 * ib + j] & 0xF) | ((q[32 * ib + 16 + j] & 0xF) << 4));
+            }
+            oq_put16(b + 2, (uint16_t) sh);
         } break;
         case OQ_Q2_K: {
             for (int j = 0; j < 16; ++j) b[j] = (uint8_t) ((ls[j] & 15) | ((lm[j] & 15) << 4));
