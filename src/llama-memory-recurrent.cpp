@@ -5,6 +5,7 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "models/optiq-cut.h"
 
 #include <algorithm>
 #include <cassert>
@@ -80,9 +81,14 @@ llama_memory_recurrent::llama_memory_recurrent(
     spv_l.resize(n_layer);
     spgb_l.resize(n_layer);
 
+    const optiq_cut cut = optiq_cut::from_env();       // an OptiQ context builds the layers of its cut only
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: skipped\n", __func__, i);
+            continue;
+        }
+        if (!cut.builds(model.layer_of_weights(i))) {
+            LLAMA_LOG_DEBUG("%s: layer %3d: outside the OptiQ cut\n", __func__, i);
             continue;
         }
 

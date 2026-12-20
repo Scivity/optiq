@@ -34,6 +34,10 @@ struct optiq_cut {
 
     bool active() const { return last >= 0; }
 
+    // the cache slot of a layer whose weights are those of layer `il_weights` (a slot of a later loop pass has the weights of its
+    // physical layer) is one the cut builds: the cache of a cut context holds those only (no cut: every one)
+    bool builds(int il_weights) const { return !active() || (il_weights >= first && il_weights <= last); }
+
     // Observe the actual residual contribution before scatter. For mHC this
     // is comb*residual, not the layer-entry stream. Keep this diagnostic
     // branch separate so observing it never renames a writer matmul.

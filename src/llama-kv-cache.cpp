@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "models/optiq-cut.h"
 
 #include <algorithm>
 #include <cassert>
@@ -162,6 +163,9 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // an OptiQ context builds the layers of its cut only (QS_START / QS_STOP): the others have no cache
+    const optiq_cut cut = optiq_cut::from_env();
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -170,6 +174,11 @@ llama_kv_cache::llama_kv_cache(
 
         if (filter && !filter(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
+            continue;
+        }
+
+        if (!cut.builds(model.layer_of_weights((int) il))) {
+            LLAMA_LOG_DEBUG("%s: layer %3d: outside the OptiQ cut\n", __func__, il);
             continue;
         }
 
@@ -262,6 +271,10 @@ llama_kv_cache::llama_kv_cache(
 
             if (filter && !filter(il)) {
                 LLAMA_LOG_DEBUG("%s: - layer %3d: filtered\n", __func__, il);
+                continue;
+            }
+
+            if (!cut.builds(model.layer_of_weights((int) il))) {
                 continue;
             }
 
