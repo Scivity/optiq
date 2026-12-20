@@ -144,6 +144,7 @@ static int oq_type_of(int ggml_type) {
         case GGML_TYPE_Q8_0: return OQ_Q8_0;
         case GGML_TYPE_IQ4_NL: return OQ_IQ4_NL;
         case GGML_TYPE_IQ4_XS: return OQ_IQ4_XS;
+        case GGML_TYPE_MXFP4: return OQ_MXFP4;
         case GGML_TYPE_IQ2_XXS: return OQ_IQ2_XXS;
         case GGML_TYPE_IQ2_XS:  return OQ_IQ2_XS;
         case GGML_TYPE_IQ2_S:   return OQ_IQ2_S;
@@ -936,6 +937,7 @@ static bool is_iquant(int qt) {
     switch ((ggml_type) qt) {
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: return true;
+        case GGML_TYPE_MXFP4: return true;                 // its quantizer takes no importance: the two starts would be one
         default: return false;
     }
 }

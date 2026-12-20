@@ -17,7 +17,12 @@
 //   IQ4_NL 32  0..15    -     1 (the constant)  -          no      T = kvalues_iq4nl (OQ_IQ4NL_VALUES)
 //   IQ4_XS 32  0..15    -     0..63  (32)       -          no      one fp16 d per block of 256
 //
-// (oq_fmt.lut = 1: the value of a code is T[q] and not q - offq; the step from a code to the next is T[q + 1] - T[q])
+//   MXFP4  32  0..15    -     1 (the constant)  -          no      T = the e2m1 values (OQ_MXFP4_VALUES), d a power of two
+//
+// (oq_fmt.lut = 1: the value of a code is T[q] and not q - offq; the step from a code to the next is T[q + 1] - T[q]; lut = 2:
+// the table of MXFP4. ggml orders its codes 0, 1, .. 12 and then -0, -1, .. -12; the engine's codes are the same 16 values in
+// increasing order, so that a step of a code is a step of the value through zero too, and oq_pack / oq_unpack translate.
+// oq_fmt.pow2 = 1: the scale is an E8M0 exponent, d = 2^(e - 128): the engine keeps it as an fp16 power of two)
 //
 // oq_unpack / oq_pack convert supported K, legacy and IQ ggml blocks to/from the engine fields; the
 // layouts follow dequantize_row_* of ggml-quants.c. d and dmin are the fp16 bit patterns.
@@ -31,11 +36,18 @@
 #endif
 
 enum { OQ_Q2_K = 2, OQ_Q3_K = 3, OQ_Q4_K = 4, OQ_Q5_K = 5, OQ_Q6_K = 6, OQ_Q4_0 = 10, OQ_Q4_1 = 11, OQ_Q5_0 = 12, OQ_Q5_1 = 13, OQ_Q8_0 = 14,
-       OQ_IQ2_XXS = 16, OQ_IQ2_XS = 17, OQ_IQ3_XXS = 18, OQ_IQ4_NL = 20, OQ_IQ3_S = 21, OQ_IQ2_S = 22, OQ_IQ4_XS = 23 };
+       OQ_IQ2_XXS = 16, OQ_IQ2_XS = 17, OQ_IQ3_XXS = 18, OQ_IQ4_NL = 20, OQ_IQ3_S = 21, OQ_IQ2_S = 22, OQ_IQ4_XS = 23, OQ_MXFP4 = 24 };
 
 // the values of the 16 codes of IQ4_NL and IQ4_XS (kvalues_iq4nl of ggml)
 #define OQ_IQ4NL_VALUES -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 static constexpr int8_t oq_iq4nl_values[16] = { OQ_IQ4NL_VALUES };
+// the values of the engine's 16 codes of MXFP4 (kvalues_mxfp4 of ggml, twice the e2m1 values, in increasing order: -0 and +0
+// are the codes 7 and 8)
+#define OQ_MXFP4_VALUES -12, -8, -6, -4, -3, -2, -1, 0, 0, 1, 2, 3, 4, 6, 8, 12
+static constexpr int8_t oq_mxfp4_values[16] = { OQ_MXFP4_VALUES };
+// the nibble ggml stores for an engine code, and back (ggml: 0..7 the values 0, 1, 2, 3, 4, 6, 8, 12; 8..15 the same negated)
+OQ_HD static inline uint8_t oq_mxfp4_nibble(int code) { return (uint8_t) (code <= 6 ? 15 - code : code == 7 ? 8 : code - 8); }
+OQ_HD static inline uint8_t oq_mxfp4_code(int nibble) { return (uint8_t) (nibble >= 9 ? 15 - nibble : nibble == 8 ? 7 : nibble + 8); }
 
 typedef struct {
     int type, SB, sbs, nsbb, nmax, offq, offs, lsmax, lmmax, has_min, blk_bytes;
@@ -46,12 +58,32 @@ typedef struct {
     int gw;      // the width of an entry of the grid: 8 or 4 weights
     int parity;  // 1: the signs of a unit of 8 have an even number of minus signs (7 of the 8 bits are stored)
     float gscale;   // grid types: the factor of the magnitude that the engine's multiplier ls = 2 s + 1 leaves out
+    int pow2;       // 1: the scale d is a power of two (MXFP4: an E8M0 exponent)
 } oq_fmt;
 
 // the value of code q of the format (the factor of d (ls - offs)); host side, the engine has its own on the device
 static inline float oq_value(const oq_fmt & F, int q) {
     if (F.grid) return ((q & 0x80) ? -1.0f : 1.0f) * (float) (q & 0x7F) * F.gscale;
+    if (F.lut == 2) return (float) oq_mxfp4_values[q & 15];
     return F.lut ? (float) oq_iq4nl_values[q] : (float) (q - F.offq);
+}
+
+// MXFP4: the fp16 bits of the power of two d = 2^(e - 128) (0 below the range of fp16, where the weights are below 2^-21), and
+// the exponent of an fp16 power of two (e = 0 for 0: ggml reads 2^-128 there)
+OQ_HD static inline uint16_t oq_e8m0_to_half(uint8_t e) {
+    const int p = (int) e - 128;
+    if (p < -24) return 0;
+    if (p > 15) return (uint16_t) (30 << 10);              // 2^15, the largest power of two of fp16
+    return p >= -14 ? (uint16_t) ((p + 15) << 10) : (uint16_t) (1u << (p + 24));
+}
+OQ_HD static inline uint8_t oq_half_to_e8m0(uint16_t h) {
+    h &= 0x7FFF;
+    if (!h) return 0;
+    const int exp = h >> 10, man = h & 0x3FF;
+    int p;
+    if (exp) p = exp - 15 + (man >= 0x200 ? 1 : 0);        // a power of two has man = 0; anything else is rounded to the nearer
+    else { p = -24; for (int m = man; m > 1; m >>= 1) ++p; }
+    return (uint8_t) (p + 128);
 }
 
 #include "optiq-iqgrid.h"
@@ -71,6 +103,8 @@ static inline oq_fmt oq_fmt_of(int type) {
         // a table of 16 values: w = d (ls - offs) T[q]; IQ4_NL has the scale of a block of 32 only, IQ4_XS a 6-bit multiplier per 32 and the fp16 d of 256
         case OQ_IQ4_NL: return { OQ_IQ4_NL, 32, 5, 1, 15, 0, 0,  1, 0, 0, 18,  32,  1, 1 };
         case OQ_IQ4_XS: return { OQ_IQ4_XS, 32, 5, 8, 15, 0, 32, 63, 0, 0, 136, 256, 0, 1 };
+        // the e2m1 table of 16 values with one power-of-two scale per block of 32 (the E8M0 byte and 16 bytes of nibbles)
+        case OQ_MXFP4:  return { OQ_MXFP4, 32, 5, 1, 15, 0, 0,  1, 0, 0, 17,  32,  1, 2, 0, 0, 0, 0.0f, 1 };
         // the grid types: ls = 2 s + 1 (1..31, odd), w = d ls gscale sign magnitude; the last four fields are grid, gw, parity, gscale
         case OQ_IQ2_XXS: return { OQ_IQ2_XXS, 32, 5, 8,  127, 0, 0, 31, 0, 0, 66,  256, 0, 0, 1, 8, 1, 0.125f };
         case OQ_IQ2_XS:  return { OQ_IQ2_XS,  16, 4, 16, 127, 0, 0, 31, 0, 0, 74,  256, 0, 0, 1, 8, 1, 0.125f };
@@ -136,6 +170,10 @@ OQ_HD static inline void oq_unpack(int type, const uint8_t * b, uint8_t * q, uin
         case OQ_IQ4_NL: {                                  // d, then 16 bytes: the low nibble is the weight j, the high one j + 16
             *d = oq_u16(b); *dm = 0; ls[0] = 1; lm[0] = 0;
             for (int j = 0; j < 16; ++j) { q[j] = b[2 + j] & 0xF; q[j + 16] = b[2 + j] >> 4; }
+        } break;
+        case OQ_MXFP4: {                                   // the E8M0 byte, then 16 bytes of nibbles as IQ4_NL
+            *d = oq_e8m0_to_half(b[0]); *dm = 0; ls[0] = 1; lm[0] = 0;
+            for (int j = 0; j < 16; ++j) { q[j] = oq_mxfp4_code(b[1 + j] & 0xF); q[j + 16] = oq_mxfp4_code(b[1 + j] >> 4); }
         } break;
         case OQ_IQ4_XS: {                                  // d, scales_h (16 bits), scales_l (4 bytes), 128 bytes of nibbles
             const uint32_t sh = oq_u16(b + 2);
@@ -231,6 +269,10 @@ OQ_HD static inline void oq_pack(int type, uint8_t * b, const uint8_t * q, const
         case OQ_IQ4_NL: {
             oq_put16(b, d);
             for (int j = 0; j < 16; ++j) b[2 + j] = (uint8_t) ((q[j] & 0xF) | ((q[j + 16] & 0xF) << 4));
+        } break;
+        case OQ_MXFP4: {
+            b[0] = oq_half_to_e8m0(d);
+            for (int j = 0; j < 16; ++j) b[1 + j] = (uint8_t) (oq_mxfp4_nibble(q[j] & 0xF) | (oq_mxfp4_nibble(q[j + 16] & 0xF) << 4));
         } break;
         case OQ_IQ4_XS: {
             oq_put16(b, d);

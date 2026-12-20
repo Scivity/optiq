@@ -474,6 +474,14 @@ static void save_dumps(const optiq_dumps & D, const std::string & dir) {
     }
 }
 
+// the types the search does: the K types, the legacy blocks of 32, the I-quants it has codebooks for, and MXFP4
+static bool searchable(int t) {
+    return t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
+           t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q8_0 ||
+           t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S ||
+           t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_MXFP4;
+}
+
 static int main_impl(int argc, char ** argv) {
     optiq_mem::init();
     std::setlocale(LC_NUMERIC, "C");
@@ -508,9 +516,9 @@ static int main_impl(int argc, char ** argv) {
                                                       {"q5_0", GGML_TYPE_Q5_0}, {"q5_1", GGML_TYPE_Q5_1}, {"q8_0", GGML_TYPE_Q8_0},
                                                       {"iq4_nl", GGML_TYPE_IQ4_NL}, {"iq4_xs", GGML_TYPE_IQ4_XS},
                                                       {"iq2_xxs", GGML_TYPE_IQ2_XXS}, {"iq2_xs", GGML_TYPE_IQ2_XS}, {"iq2_s", GGML_TYPE_IQ2_S},
-                                                      {"iq3_xxs", GGML_TYPE_IQ3_XXS}, {"iq3_s", GGML_TYPE_IQ3_S} };
+                                                      {"iq3_xxs", GGML_TYPE_IQ3_XXS}, {"iq3_s", GGML_TYPE_IQ3_S}, {"mxfp4", GGML_TYPE_MXFP4} };
     if (!types.count(qtype_name)) {
-        fprintf(stderr, "unknown --ol-type %s (q2_K q3_K q4_K q5_K q6_K q4_0 q4_1 q5_0 q5_1 q8_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs)\n", qtype_name.c_str());
+        fprintf(stderr, "unknown --ol-type %s (q2_K q3_K q4_K q5_K q6_K q4_0 q4_1 q5_0 q5_1 q8_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4)\n", qtype_name.c_str());
         return 1;
     }
     ggml_type qtype = types.at(qtype_name);
@@ -533,12 +541,7 @@ static int main_impl(int argc, char ** argv) {
             }
             return -1;
         };
-        auto is_k = [](int t) {          // the types the search does: the K types and the legacy blocks of 32
-            return t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
-                   t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q8_0 ||
-                   t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S ||
-                   t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
-        };
+        auto is_k = [](int t) { return searchable(t); };
         if (!rc.default_type.empty()) {
             const int t = type_by_name(rc.default_type);
             if (t >= 0 && is_k(t)) { qtype = (ggml_type) t; }
@@ -684,6 +687,30 @@ static int main_impl(int argc, char ** argv) {
     }
     optiq_set_present(&have);
     std::filesystem::create_directories(out);
+    // A source tensor in a type the search does that is not larger than its target (the MXFP4 experts of a native FP4 model
+    // under q4_K, a q8_0 tensor under q8_0) is searched in its own type: the same size and the same kernels as the source,
+    // with the search's error instead of the source's. A larger target would only be bloat over the same information
+    {
+        size_t native = 0;
+        auto bpw = [](ggml_type t) { return double(ggml_type_size(t)) * 8.0 / double(ggml_blck_size(t)); };
+        for (const auto & kv : tmap) {
+            const ggml_type source = kv.second->type, target = ggml_type(optiq_type_of(kv.first));
+            if (source == target || !searchable(source) || !optiq_wanted(kv.first) || rows_types.count(kv.first)) continue;
+            if (kv.second->ne[0] % ggml_blck_size(source) || bpw(source) > bpw(target)) continue;
+            bool staged = false;
+            for (const auto & stage : A->stages) for (const auto & w : stage.weights) {
+                int layer = -1;
+                if (sscanf(kv.first.c_str(), "blk.%d.", &layer) == 1 && kv.first == "blk." + std::to_string(layer) + "." + w + ".weight") staged = true;
+            }
+            if (!staged) continue;
+            recipe_types[kv.first] = source;
+            ++native;
+        }
+        if (native) {
+            optiq_set_recipe(recipe_types, recipe_skip, (int) qtype);
+            LOG_INF("%zu tensors of the source are not larger than their target: they are searched in their own type\n", native);
+        }
+    }
 
     // The vanilla reference needs a layer to be a function of the stream that enters it alone: not a looped model (the core layers run from the
     // embeddings), not attention residuals over blocks (they read the inputs of earlier blocks), not a layer that reads the cache of an earlier one

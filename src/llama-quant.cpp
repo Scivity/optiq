@@ -3444,6 +3444,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         if (const auto ot = optiq_types.find(metadata[i].name); ot != optiq_types.end()) {
             metadata[i].target_type = ot->second;
+        } else if (params->optiq_dir && ggml_is_quantized(tensor->type)) {
+            // an OptiQ export from a quantized source (q8_0, mxfp4): a tensor the search did not do is the source's own, byte
+            // for byte (a quantization of a quantization is worse than both, and a larger type than the source is only bloat)
+            metadata[i].target_type = tensor->type;
         } else if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
@@ -3685,7 +3689,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         // OptiQ: the rows of this tensor were searched by optiq-layer, they are written as they are
         std::ifstream optiq_rows;
         int64_t optiq_ne0 = 0;
-        if (params->optiq_dir && quantize && !params->dry_run) {
+        // (also where the target is the type the tensor already has: a q8_0 source searched as q8_0 has rows of its own)
+        if (params->optiq_dir && !params->dry_run && (quantize || optiq_types.count(ggml_get_name(tensor)))) {
             optiq_rows.open(std::string(params->optiq_dir) + "/" + ggml_get_name(tensor) + ".q", std::ios::binary | std::ios::ate);
             if (optiq_rows) {
                 const int64_t blck = ggml_blck_size(new_type);
@@ -3778,7 +3783,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
                 }
 
-                if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
+                // an OptiQ export takes its source as the reference model, whatever its type (q8_0, mxfp4): the tensors the search
+                // did not do are quantized from it as the stock rules say
+                if (ggml_is_quantized(tensor->type) && !params->allow_requantize && !params->optiq_dir) {
                     throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
                 }
 

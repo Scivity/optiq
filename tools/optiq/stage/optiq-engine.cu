@@ -239,11 +239,32 @@ __device__ __forceinline__ float oq_lut(int q) {
     const uint32_t w = (q & 8) ? ((q & 4) ? OQ_LUT_W3 : OQ_LUT_W2) : ((q & 4) ? OQ_LUT_W1 : OQ_LUT_W0);
     return (float) (int) (int8_t) ((w >> (8 * (q & 3))) & 0xFF);
 }
+constexpr uint32_t oq_mx_word(int i) {
+    return (uint32_t) (uint8_t) oq_mxfp4_values[i] | ((uint32_t) (uint8_t) oq_mxfp4_values[i + 1] << 8) |
+           ((uint32_t) (uint8_t) oq_mxfp4_values[i + 2] << 16) | ((uint32_t) (uint8_t) oq_mxfp4_values[i + 3] << 24);
+}
+constexpr uint32_t OQ_MX_W0 = oq_mx_word(0), OQ_MX_W1 = oq_mx_word(4), OQ_MX_W2 = oq_mx_word(8), OQ_MX_W3 = oq_mx_word(12);
+__device__ __forceinline__ float oq_lut_mx(int q) {
+    const uint32_t w = (q & 8) ? ((q & 4) ? OQ_MX_W3 : OQ_MX_W2) : ((q & 4) ? OQ_MX_W1 : OQ_MX_W0);
+    return (float) (int) (int8_t) ((w >> (8 * (q & 3))) & 0xFF);
+}
+__device__ __forceinline__ float oq_table(const oq_fmt & F, int q) { return F.lut == 2 ? oq_lut_mx(q & 15) : oq_lut(q & 15); }
 __device__ __forceinline__ float oq_v(const oq_fmt & F, int q) {
     if (F.grid) return ((q & 0x80) ? -1.0f : 1.0f) * (float) (q & 0x7F) * F.gscale;        // the grid types: bit 7 the sign, the rest the magnitude
-    return F.lut ? oq_lut(q & 15) : (float) (q - F.offq);
+    return F.lut ? oq_table(F, q) : (float) (q - F.offq);
 }
-__device__ __forceinline__ float oq_dv(const oq_fmt & F, int q, int dq) { return F.lut ? oq_lut((q + dq) & 15) - oq_lut(q & 15) : (float) dq; }
+__device__ __forceinline__ float oq_dv(const oq_fmt & F, int q, int dq) { return F.lut ? oq_table(F, q + dq) - oq_table(F, q) : (float) dq; }
+
+// The fp16 scale a line search lands on: the nearest fp16 to nv; for a power-of-two scale (MXFP4) the better of the two powers
+// of two around it for the quadratic change 2 delta lin + delta^2 quad of the objective (positive: the sign is in the codes)
+__device__ __forceinline__ __half oq_scale_to(const oq_fmt & F, float nv, float hv, float lin, float quad) {
+    if (!F.pow2) return __float2half_rn(nv);
+    const float lo_min = 5.9604645e-8f, hi_max = 32768.0f;  // 2^-24 and 2^15: the powers of two fp16 has
+    const float v = fminf(fmaxf(nv, lo_min), hi_max);
+    const float lo = exp2f(floorf(log2f(v))), hi = fminf(2.0f * lo, hi_max);
+    auto df = [&](float s) { const float d = s - hv; return 2.0f * d * lin + d * d * quad; };
+    return __float2half_rn(df(hi) < df(lo) ? hi : lo);
+}
 
 __device__ __forceinline__ float recon(const oq_fmt & F, const uint8_t * q, const uint8_t * ls, const uint8_t * lm, const __half * d, const __half * dm, int l) {
     const int QK = F.qk;
@@ -674,7 +695,7 @@ __global__ void k_k2_descent(const float * X, int n, oq_fmt F, const float * G, 
                 const float hv = __half2float(h);
                 float nv = hv - lin / quad;
                 if ((F.has_min && F.qk == 256) || F.grid) nv = max(nv, 0.0f);        // the affine K types have non-negative scale and min (so do the grid types); Q3_K and Q6_K scales carry a sign (the legacy ones keep their sign)
-                const __half nh = __float2half_rn(nv);
+                const __half nh = oq_scale_to(F, nv, hv, lin, quad);
                 const float delta = __half2float(nh) - hv;
                 if (delta == 0.0f || !isfinite(delta)) continue;
                 const float df = 2.0f * delta * lin + delta * delta * quad;
@@ -1018,7 +1039,7 @@ __global__ void __launch_bounds__(NT, MINB) k_k2_reg(const float * __restrict__ 
                 const float hv = __half2float(h);
                 float nv = hv - __fdividef(lin, quad);
                 if (F.has_min && F.qk == 256) nv = max(nv, 0.0f);
-                const __half nh = __float2half_rn(nv);
+                const __half nh = oq_scale_to(F, nv, hv, lin, quad);
                 const float delta = __half2float(nh) - hv;
                 if (delta == 0.0f || !isfinite(delta)) continue;
                 const float df = 2.0f * delta * lin + delta * delta * quad;

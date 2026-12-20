@@ -21,7 +21,7 @@ static int check_rows(const char * path, const char * tname) {
         { "q2_K", GGML_TYPE_Q2_K, OQ_Q2_K }, { "q3_K", GGML_TYPE_Q3_K, OQ_Q3_K }, { "q4_K", GGML_TYPE_Q4_K, OQ_Q4_K }, { "q5_K", GGML_TYPE_Q5_K, OQ_Q5_K },
         { "q6_K", GGML_TYPE_Q6_K, OQ_Q6_K }, { "q8_0", GGML_TYPE_Q8_0, OQ_Q8_0 }, { "iq4_nl", GGML_TYPE_IQ4_NL, OQ_IQ4_NL }, { "iq4_xs", GGML_TYPE_IQ4_XS, OQ_IQ4_XS },
         { "iq2_xxs", GGML_TYPE_IQ2_XXS, OQ_IQ2_XXS }, { "iq2_xs", GGML_TYPE_IQ2_XS, OQ_IQ2_XS }, { "iq2_s", GGML_TYPE_IQ2_S, OQ_IQ2_S },
-        { "iq3_xxs", GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS }, { "iq3_s", GGML_TYPE_IQ3_S, OQ_IQ3_S } };
+        { "iq3_xxs", GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS }, { "iq3_s", GGML_TYPE_IQ3_S, OQ_IQ3_S }, { "mxfp4", GGML_TYPE_MXFP4, OQ_MXFP4 } };
     ggml_type g = GGML_TYPE_COUNT;
     int oq = 0;
     for (const auto & t : T) if (!strcmp(t.name, tname)) { g = t.g; oq = t.oq; }
@@ -73,8 +73,20 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_Q5_1, OQ_Q5_1, "q5_1" }, { GGML_TYPE_Q8_0, OQ_Q8_0, "q8_0" },
         { GGML_TYPE_IQ4_NL, OQ_IQ4_NL, "iq4_nl" }, { GGML_TYPE_IQ4_XS, OQ_IQ4_XS, "iq4_xs" },
         { GGML_TYPE_IQ2_XXS, OQ_IQ2_XXS, "iq2_xxs" }, { GGML_TYPE_IQ2_XS, OQ_IQ2_XS, "iq2_xs" }, { GGML_TYPE_IQ2_S, OQ_IQ2_S, "iq2_s" },
-        { GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS, "iq3_xxs" }, { GGML_TYPE_IQ3_S, OQ_IQ3_S, "iq3_s" } };
+        { GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS, "iq3_xxs" }, { GGML_TYPE_IQ3_S, OQ_IQ3_S, "iq3_s" }, { GGML_TYPE_MXFP4, OQ_MXFP4, "mxfp4" } };
     int ksigns_bad = 0;
+    {   // MXFP4: the engine's codes are the values of ggml in increasing order, and the E8M0 exponents of fp16 come back
+        int order_bad = 0, scale_bad = 0;
+        static const int8_t ggml_values[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+        for (int c = 0; c < 16; ++c) {
+            order_bad += ggml_values[oq_mxfp4_nibble(c)] != oq_mxfp4_values[c] || oq_mxfp4_code(oq_mxfp4_nibble(c)) != c;
+            if (c && oq_mxfp4_values[c] < oq_mxfp4_values[c - 1]) ++order_bad;
+        }
+        for (int e = 104; e <= 143; ++e) scale_bad += oq_half_to_e8m0(oq_e8m0_to_half((uint8_t) e)) != e ||
+                                                       h2f(oq_e8m0_to_half((uint8_t) e)) != std::ldexp(1.0f, e - 128);
+        printf("mxfp4 codes: %d wrong, scales: %d of 40 exponents wrong  %s\n", order_bad, scale_bad, (order_bad || scale_bad) ? "BAD" : "ok");
+        bad += (order_bad || scale_bad) ? 1 : 0;
+    }
     for (int i = 0; i < 128; ++i) ksigns_bad += oq_ksigns_ggml(i) != oq_ksigns(i);
     printf("sign table: %d of 128 entries differ from ggml  %s\n", ksigns_bad, ksigns_bad ? "BAD" : "ok");
     bad += ksigns_bad != 0;
