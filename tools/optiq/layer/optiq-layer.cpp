@@ -162,6 +162,9 @@ struct capture {
     // once per pass, with the same weights) is dumped on every use
     std::map<std::string, int> seen;
     int visits = 1;
+    bool measure_exit = false;
+    std::shared_ptr<optiq_buffer<uint16_t>> measured_drift;
+    double measured_loss = 0;
     bool fold_group = false, fold_dense = false;
     struct route_pending { optiq_buffer<float> x, c; std::vector<int32_t> ids; int64_t width = 0, slots = 0, tokens = 0, coeff_slots = 0, coeff_tokens = 0; };
     std::map<int, route_pending> pending;
@@ -200,7 +203,7 @@ static const optiq_arch * A = nullptr;          // the architecture of the loade
 
 // true when the stage has everything it needs from this batch: the graph can stop
 static bool stage_done() {
-    if (C.want_out || C.export_out || !C.pending.empty() || C.want.empty()) {
+    if (C.want_out || C.export_out || C.measure_exit || !C.pending.empty() || C.want.empty()) {
         return false;
     }
     for (const auto & k : C.want) {
@@ -482,6 +485,32 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
     }
     // the state a looped core leaves (optiq_export_out, optiq_export_blk<j>): the output of its last visit and the block
     // vector of its last pass, laid out as the carried streams (one entry per sequence of the batch)
+    if (C.measure_exit && !strcmp(t->name,"optiq_export_out")) {
+        if (ask) return true;
+        if (++C.seen[t->name]!=1 || t->type!=GGML_TYPE_F32 || !ggml_is_contiguous(t) || !C.out_count || ggml_nelements(t)%C.out_count)
+            throw std::runtime_error("invalid coadaptation exit");
+        const size_t n=ggml_nelements(t)/C.out_count;
+        const auto & v=C.export_streams.at("optiq_export_out");
+        optiq_buffer<float> q(ggml_nelements(t));
+        ggml_backend_tensor_get(t,q.data(),0,q.size()*sizeof(float));
+        if (C.measured_drift && C.measured_drift->empty()) C.measured_drift->resize_uninitialized(v.size()*n);
+        for (size_t k=0;k<C.out_count;++k) {
+            const size_t j=C.out_first+k;
+            if (v.at(j).size()!=n) throw std::runtime_error("coadaptation boundary mismatch");
+            for (size_t i=0;i<n;++i) {
+                const float d=q[k*n+i]-v[j][i];
+                C.measured_loss+=double(d)*d;
+                if (C.measured_drift) {
+                    const uint16_t h = float_to_bf16(d);
+                    // A finite FP32 difference can round to infinity in BF16.
+                    if ((h & 0x7f80u) == 0x7f80u)
+                        C.measured_loss = HUGE_VAL;
+                    (*C.measured_drift)[j*n+i] = h;
+                }
+            }
+        }
+        return true;
+    }
     if (C.export_out && !strncmp(t->name, "optiq_export_", 13)) {
         const auto it = C.export_streams.find(t->name);
         if (it == C.export_streams.end()) return false; // not needed by suffix
@@ -935,6 +964,91 @@ static bool set_quant(ggml_tensor * t, ggml_type type, const optiq_buffer<uint8_
     ggml_backend_tensor_set(t, q.data(), 0, q.size());
     return t->ne[0] != ne0_before;
 }
+
+// A coadaptation trial owns only changed tensors. The existing current rows
+// remain immutable until every candidate file has been published.
+class coadapt_trial {
+    struct entry {
+        ggml_tensor * tensor;
+        ggml_type type;
+        optiq_buffer<uint8_t> * current;
+        optiq_buffer<uint8_t> * candidate;
+        std::filesystem::path path, staged, backup;
+        bool installed = false, published = false;
+    };
+    std::vector<entry> entries;
+    std::filesystem::path dir;
+    bool committed = false;
+
+    static void write_rows(const std::filesystem::path & path, const optiq_buffer<uint8_t> & rows) {
+        FILE * f = fopen(path.c_str(), "wb");
+        if (!f) throw std::system_error(errno, std::generic_category(), path.string());
+        const bool ok = fwrite(rows.data(), 1, rows.size(), f) == rows.size() &&
+                        fflush(f) == 0 && fsync(fileno(f)) == 0;
+        const int rc = fclose(f);
+        if (!ok || rc) throw std::system_error(errno ? errno : EIO, std::generic_category(), path.string());
+    }
+
+public:
+    coadapt_trial() = default;
+    coadapt_trial(const coadapt_trial &) = delete;
+    coadapt_trial & operator=(const coadapt_trial &) = delete;
+
+    void add(ggml_tensor * tensor, ggml_type type, optiq_buffer<uint8_t> & current,
+             optiq_buffer<uint8_t> & candidate, const std::filesystem::path & path) {
+        if (tensor->type != type || current.size() != ggml_nbytes(tensor) || candidate.size() != current.size())
+            throw std::runtime_error("invalid coadaptation trial geometry: " + path.string());
+        entries.push_back({tensor, type, &current, &candidate, path, {}, {}});
+    }
+
+    void install() {
+        for (auto & e : entries) {
+            e.installed = true;
+            set_quant(e.tensor, e.type, *e.candidate);
+        }
+    }
+
+    void commit(const std::string & out) {
+        // Same filesystem as the destination; backups are hard links, not
+        // copies of the old quantized payload. Prepare everything before publish.
+        auto pattern = (std::filesystem::path(out) / ".coadapt-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::system_error(errno, std::generic_category(), pattern);
+        try { dir = pattern; }
+        catch (...) { rmdir(pattern.c_str()); throw; }
+        for (size_t i = 0; i < entries.size(); ++i) {
+            auto & e = entries[i];
+            e.staged = dir / (std::to_string(i) + ".new");
+            e.backup = dir / (std::to_string(i) + ".old");
+            if (!std::filesystem::is_regular_file(e.path) || std::filesystem::file_size(e.path) != e.current->size())
+                throw std::runtime_error("missing or invalid current rows: " + e.path.string());
+            std::filesystem::create_hard_link(e.path, e.backup);
+            write_rows(e.staged, *e.candidate);
+        }
+        for (auto & e : entries) {
+            std::filesystem::rename(e.staged, e.path);
+            e.published = true;
+        }
+        // No throwing operation between changing the expansion point and commit.
+        for (auto & e : entries) e.current->swap(*e.candidate);
+        committed = true;
+    }
+
+    ~coadapt_trial() noexcept {
+        if (!committed) {
+            // A failed rollback is fatal: never continue with mixed weights.
+            try {
+                for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+                    if (it->published) std::filesystem::rename(it->backup, it->path);
+                    if (it->installed) set_quant(it->tensor, it->type, *it->current);
+                }
+            } catch (...) { std::terminate(); }
+        }
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+};
 
 // analysis mode: the dumps of a stage as files <dir>/ad.<name>.f32 / .shape / .ids / .idshape, a shared dump once and
 // the others as <name>.alias
@@ -1468,7 +1582,7 @@ static int main_impl(int argc, char ** argv) {
         optiq_capture_queue writer;
         C.writer = &writer; C.out = outs;
         if (side) {
-            if (outs || C.export_out) throw std::logic_error("a side capture rides only on a stage capture");
+            if (outs || C.export_out || C.measure_exit) throw std::logic_error("a side capture rides only on a stage capture");
             side->writer = &writer;
         }
         struct capture_reset {
@@ -1554,6 +1668,7 @@ static int main_impl(int argc, char ** argv) {
             }
             check_batch();
             if (side) { side_swap s; check_batch(); }
+            if (C.measure_exit && C.seen["optiq_export_out"]!=1) throw std::runtime_error("missing coadaptation exit");
             if (C.export_out) for (const auto & kv : C.export_streams) {
                 if (C.seen[kv.first] != 1) throw std::runtime_error("missing core export: " + kv.first);
             }
@@ -1707,6 +1822,12 @@ static int main_impl(int argc, char ** argv) {
         }
         return total;
     };
+    bool coadapt = false;
+    // A successful trial is also the capture of the next writer. A rejected
+    // trial cannot supply that capture: its trajectory has been rolled back.
+    optiq_dumps next_capture;
+    int next_layer = -1, next_stage = -1;
+    double next_loss = 0;
     auto stage_weights = [&](int l, size_t k) {
         std::vector<std::string> names;
         const auto prefix = "blk." + std::to_string(l) + ".";
@@ -1714,7 +1835,7 @@ static int main_impl(int argc, char ** argv) {
             if (tmap.count(prefix + w + ".weight")) names.push_back(w);
         return names;
     };
-    auto writer_kind = [&](int l, size_t k, const std::vector<std::string> & names) {
+    auto writer_kind = [&](int l, size_t k, const std::vector<std::string> & names, bool current) {
         if (!loop_mode || !quantize || l < loop_start || l >= loop_end || names.size() != 1) return 0;
         const auto & sd = A->stages[k];
         const auto & w = names.front();
@@ -1722,6 +1843,11 @@ static int main_impl(int argc, char ** argv) {
         const auto * t = tmap.at(name);
         if (!optiq_wanted(name) || !stage_exists(l,k) || !A->hc_weight_node.empty()) return 0;
         if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1) return 0;
+        if (current) {
+            const auto qt = (ggml_type)optiq_type_of(name);
+            if (t->type != qt || !ggml_get_type_traits(qt)->to_float || !ggml_is_contiguous(t) ||
+                t->ne[1] != hp.n_embd || t->ne[0] % ggml_blck_size(qt)) return 0;
+        }
         if (sd.group) {
             if (w != sd.weights.front() || chunks.size() > size_t(INT32_MAX) / seq_tokens) return 0;
             return 2;
@@ -1730,6 +1856,12 @@ static int main_impl(int argc, char ** argv) {
         if (std::find(A->attention_writers.begin(), A->attention_writers.end(), w) != A->attention_writers.end() ||
             std::find(A->feedforward_writers.begin(), A->feedforward_writers.end(), w) != A->feedforward_writers.end()) return 1;
         return 0;
+    };
+    auto next_writer = [&](int layer, size_t after) {
+        for (int l = layer; l < loop_end && l <= to; ++l)
+            for (size_t k = l == layer ? after + 1 : 0; k < A->stages.size(); ++k)
+                if (writer_kind(l,k,stage_weights(l,k),true)) return std::make_pair(l,int(k));
+        return std::make_pair(-1,-1);
     };
     auto configure_fold = [&](int l, size_t k, int kind, optiq_dumps & dumps) {
         C.layer = l; C.stage = int(k)+1; C.visits = loop_count;
@@ -1769,7 +1901,7 @@ static int main_impl(int argc, char ** argv) {
         const bool ple_layer = is_ple_layer(L);
         const bool carried_only = L < from;                   // a layer below the sweep: its rows are saved, it is only carried
         cur_elapsed = 0; cur_normal = 0; cur_normal_known = true;
-        if (quantize && L + 1 <= to && L + 1 >= from) {
+        if (quantize && !coadapt && L + 1 <= to && L + 1 >= from) {
             optiq_prefetch_layer(L + 1, (int) qtype);     // the next layer's while this one runs (the CPU is idle during captures)
         }
         C.layer = L;
@@ -1814,7 +1946,7 @@ static int main_impl(int argc, char ** argv) {
         // Save only the original core boundary, before installing any core rows.
         // The method rows of the core are pending until the entry to their layer.
         // The prelude and retained inputs are reconstructed from their carried distances.
-        if (in_core && L == loop_start && use_ref && to >= loop_end-1) {
+        if (in_core && L == loop_start && use_ref && !coadapt && to >= loop_end-1) {
             C.stage = 0;
             C.want.clear(); C.only.clear(); C.direct.clear(); C.want_moe = false;
             C.mid = false; C.entry = false; C.entry_required = false; C.hcw = false;
@@ -1830,7 +1962,7 @@ static int main_impl(int argc, char ** argv) {
         }
         // the saved rows of this layer (a layer below the sweep, a tensor of method rows): its weights from now on, the vanilla
         // tensor kept for the reference
-        const bool saved_padded = install_pending(L, L, L, use_ref);
+        const bool saved_padded = !coadapt && install_pending(L, L, L, use_ref);
         if (saved_padded) {
             // The reference context has the original widths of L and the
             // current widths of every other layer, including earlier core layers.
@@ -1851,7 +1983,8 @@ static int main_impl(int argc, char ** argv) {
             const int stage = (int) si + 1;
             const auto present = stage_weights(L, si);
             if (!stage_exists(L, si) || present.empty()) continue;
-            const int kind = writer_kind(L, si, present);
+            const int kind = writer_kind(L, si, present, coadapt);
+            if (coadapt && !kind) continue;
             C.stage = stage;
             optiq_progress stage_progress("L" + std::to_string(L) + "/S" + std::to_string(stage) + "/" + std::to_string(A->stages.size()) + " " + present.front(), 0, true, "steps",
                                           stage_count[si] ? stage_sum[si] / stage_count[si] : 0);
@@ -1887,12 +2020,12 @@ static int main_impl(int argc, char ** argv) {
             C.route_name = C.prefix + present.front() + ".weight";
             const bool local_fold = kind != 0;
             if (local_fold) configure_fold(L, si, kind, D);
-            C.mid = use_ref && !A->mid_nodes.empty() && closes_ffn;
+            C.mid = use_ref && !coadapt && !A->mid_nodes.empty() && closes_ffn;
             // the attention writer takes back the distance of the base it writes onto, which the graph shows as its own node;
             // on a block start there is no such base (the earlier stream joins the mixed blocks and is not written onto)
             const bool block_start = bs > 0 && L % bs == 0;
             C.entry_required = false;
-            C.entry = use_ref && !A->entry_node.empty() && closes_attn;
+            C.entry = use_ref && !coadapt && !A->entry_node.empty() && closes_attn;
             if (C.entry) C.entry_required = !block_start;
             // the stage waits for the residual observers it needs: without them the graph would stop at the last weight
             if (C.mid && !A->entry_node.empty()) C.want.insert("stream_mid");
@@ -1910,7 +2043,27 @@ static int main_impl(int argc, char ** argv) {
             // stream minus its distance from the vanilla one. At layer 0 before any swap the two are one run, and the reference is the capture
             optiq_dumps Dv;
             const auto t0 = std::chrono::steady_clock::now();
-            run_all(enter, nullptr, &blocks_in);
+            if (coadapt && next_layer >= 0 && (next_layer != L || next_stage != int(si)))
+                throw std::logic_error("next writer capture does not match stage schedule");
+            const bool reuse = coadapt && next_layer == L && next_stage == int(si);
+            if (reuse) {
+                D = std::move(next_capture);
+                next_capture = optiq_dumps{};
+                C.measured_loss = next_loss;
+                C.measured_drift.reset();
+                next_layer = next_stage = -1;
+            } else {
+                if (coadapt) { C.measure_exit=true; C.measured_loss=0; C.measured_drift=std::make_shared<optiq_buffer<uint16_t>>(); }
+                run_all(enter, nullptr, &blocks_in);
+            }
+            const double baseline_loss=C.measured_loss;
+            if (coadapt) {
+                C.measure_exit=false; if (!reuse) D.exit_drift=std::move(C.measured_drift);
+                if (!std::isfinite(baseline_loss))
+                    throw std::runtime_error("non-finite coadaptation baseline or BF16 exit drift at layer " +
+                        std::to_string(L) + " stage " + std::to_string(stage));
+                for (const auto & w:present) { const auto name=C.prefix+w+".weight"; D.current_rows[name]=raw(tmap.at(name)); }
+            }
             if (C.fold_group) D.folded_tokens=chunks.size()*seq_tokens;
             for (const auto & consumer : A->normalized_outputs) {
                 const std::string name = C.prefix + consumer.projection + ".weight";
@@ -1927,7 +2080,7 @@ static int main_impl(int argc, char ** argv) {
                     hp.n_head(L), hp.n_head_kv(L), consumer.epsilon >= 0 ? consumer.epsilon : hp.f_norm_rms_eps);
                 if (geometry.head) D.pull[name] = std::move(geometry);
             }
-            if (use_ref && !(enter == nullptr && layer_q.empty())) {
+            if (use_ref && !coadapt && !(enter == nullptr && layer_q.empty())) {
                 if (local_fold && writer_v_stage == si) {
                     // taken in the vanilla decode of the stage before: the layer was on its bf16 weights there as it would be here
                     Dv = std::move(writer_v);
@@ -1941,7 +2094,7 @@ static int main_impl(int argc, char ** argv) {
                     int next_kind = 0;
                     if (!local_fold && next < A->stages.size() && stage_exists(L, next)) {
                         const auto names = stage_weights(L, next);
-                        if (!names.empty()) next_kind = writer_kind(L, next, names);
+                        if (!names.empty()) next_kind = writer_kind(L, next, names, false);
                     }
                     if (next_kind) {
                         writer_v = optiq_dumps{};
@@ -2057,9 +2210,49 @@ static int main_impl(int argc, char ** argv) {
             }
             std::map<std::string, optiq_buffer<uint8_t>> q;
             D.consume_group_inputs = Dv.consume_group_inputs = true;
-            if (optiq_run_stage_buffered(L, stage, device, D, &q, out, (int) qtype, use_ref && !Dv.mem.empty() ? &Dv : nullptr) != 0) {
+            if (optiq_run_stage_buffered(L, stage, device, D, &q, coadapt ? std::string() : out, (int) qtype, coadapt ? &D : use_ref && !Dv.mem.empty() ? &Dv : nullptr) != 0) {
                 LOG_ERR("layer %d stage %d failed\n", L, stage);
                 return 1;
+            }
+            if (coadapt) {
+                C.D=nullptr;
+                // Verification is an output-only decode: no stale capture callbacks.
+                C.want.clear(); C.only.clear(); C.direct.clear(); C.want_moe=false;
+                C.mid=false; C.entry=false; C.entry_required=false; C.hcw=false;
+                D.mem.clear(); Dv.mem.clear(); D.exit_drift.reset();
+                for (auto it=q.begin(); it!=q.end();) {
+                    // the search did not move a row of this tensor: nothing to try
+                    const auto & cur = D.current_rows.at(it->first);
+                    if (it->second.size() == cur.size() && (!it->second.size() || memcmp(it->second.data(), cur.data(), cur.size()) == 0)) it=q.erase(it);
+                    else ++it;
+                }
+                if (q.empty()) { stage_progress.finish(); continue; }
+                coadapt_trial trial;
+                for (auto & kv : q) trial.add(tmap.at(kv.first), (ggml_type) optiq_type_of(kv.first),
+                    D.current_rows.at(kv.first), kv.second, std::filesystem::path(out) / (kv.first + ".q"));
+                trial.install();
+                const auto next = next_writer(L, si);
+                next_capture = optiq_dumps{};
+                next_layer = next_stage = -1;
+                C.measure_exit=true; C.measured_loss=0; C.measured_drift.reset();
+                if (next.first >= 0) {
+                    const int nk = writer_kind(next.first, next.second, stage_weights(next.first,next.second),true);
+                    configure_fold(next.first, next.second, nk, next_capture);
+                    C.measured_drift = std::make_shared<optiq_buffer<uint16_t>>();
+                }
+                run_all(enter,nullptr,&blocks_in);
+                C.measure_exit=false;
+                const bool accept=std::isfinite(C.measured_loss) && C.measured_loss<=baseline_loss;
+                if (accept && next.first >= 0) {
+                    next_layer = next.first; next_stage = next.second; next_loss = C.measured_loss;
+                    next_capture.exit_drift = std::move(C.measured_drift);
+                } else { next_capture = optiq_dumps{}; C.measured_drift.reset(); }
+                C.D=nullptr; C.layer=L; C.stage=stage; C.prefix="blk."+std::to_string(L)+".";
+                C.want.clear(); C.only.clear(); C.direct.clear(); C.want_moe=false;
+                C.fold_dense=false; C.fold_group=false;
+                if (accept) trial.commit(out);
+                LOG_INF("core coadapt L%d S%d: %.9g -> %.9g (%s)\n",L,stage,baseline_loss,C.measured_loss,accept?"accepted":"rejected");
+                stage_progress.finish(); continue;
             }
             Dv.mem.clear();
             const auto t2 = std::chrono::steady_clock::now();
@@ -2101,6 +2294,9 @@ static int main_impl(int argc, char ** argv) {
                     optiq_duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count()).c_str(),
                     known ? optiq_duration(remaining).c_str() : "learning (waiting for first complete layer)");
         }
+        if (in_core && L == loop_end - 1 && use_ref && quantize && !coadapt) {
+            coadapt=true; L=loop_start-1; continue;
+        }
         if (in_core && L == loop_end - 1) {
             if (to >= loop_end) {
                 const auto t_exit = std::chrono::steady_clock::now();
@@ -2140,6 +2336,8 @@ static int main_impl(int argc, char ** argv) {
                 ++core_exit_captures;
                 LOG_INF("layer %d: core exit captured in %.1f s\n", L, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_exit).count());
             }
+            coadapt=false;
+            next_capture = optiq_dumps{}; next_layer = next_stage = -1;
             C.export_streams.clear(); C.export_deltas.clear();
             LOG_INF("core replay cumulative weight traffic: snapshot D2H %.3f GiB, restore H2D %.3f GiB, reinstall H2D %.3f GiB\n", snapshot_bytes / double(1ull << 30), restore_bytes / double(1ull << 30), install_bytes / double(1ull << 30));
         }
