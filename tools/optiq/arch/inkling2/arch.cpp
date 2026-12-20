@@ -16,6 +16,7 @@ static const optiq_arch optiq_arch_inkling2 = {
         { { "ffn_gate_up_exps" } },
         { { "ffn_down_exps" }, true },
     },
-    true, {}, "", {}, false, {}, {}, {},
+    true, { "ffn_inp" }, "", {}, false, {}, { "attn_output" }, { "ffn_down_exps" },
     { "attn_res_query", "ffn_res_query", "attn_q_clip", "attn_rel_bias", "attn_rel_clip", "attn_k_conv", "attn_v_conv", "attn_post_conv", "ffn_post_conv" },
+    false, false, { { "attn_output", "attn_post_conv" }, { "ffn_down_exps", "ffn_post_conv" } }, "optiq_entry",
 };

@@ -43,6 +43,8 @@
 #include "../recipe/recipe-yaml.h"
 
 #include <algorithm>
+#include <functional>
+#include <unordered_map>
 #include <chrono>
 #include <clocale>
 #include <cstdio>
@@ -55,6 +57,10 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <exception>
+#include <cerrno>
+#include <system_error>
+#include <unistd.h>
 
 
 using optiq_streams = std::vector<optiq_buffer<float>>;
@@ -76,6 +82,15 @@ struct optiq_deltas {
     }
     const uint16_t * sequence(size_t i) const { return values.data() + i * sequence_size; }
     uint16_t * sequence(size_t i) { return values.data() + i * sequence_size; }
+
+    // a copy of the distance, for a stream that is kept (a block start) while the carried one goes on: the kept stream and its distance must not change
+    optiq_deltas clone() const {
+        optiq_deltas d;
+        d.values = values;
+        d.sequence_size = sequence_size;
+        d.ready_sequences = ready_sequences;
+        return d;
+    }
 };
 
 static inline float bf16_to_float(uint16_t h) {
@@ -100,6 +115,21 @@ template<class F> static void par_range(size_t n, F && fn, size_t min_chunk = 1 
     for (auto & x : th) x.join();
 }
 
+// the stream of the vanilla model from a carried one and its distance: o -= d, over the sequences [first, first + count) of the batch, a sequence
+// at a time (the distance is bf16, the stream fp32); a sequence that has no distance yet is left as it is
+static void subtract_delta(optiq_owned_array<float> & o, size_t first, size_t count, const optiq_streams & in, const optiq_deltas & delta) {
+    float * p = o.data();
+    for (size_t k = 0; k < count; ++k) {
+        const size_t sz = in[first + k].size();
+        if (first + k < delta.ready_sequences) {
+            if (delta.sequence_size != sz) throw std::runtime_error("the distance of the vanilla stream does not match the stream");
+            const uint16_t * dd = delta.sequence(first + k);
+            par_range(sz, [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) p[i] -= bf16_to_float(dd[i]); });
+        }
+        p += sz;
+    }
+}
+
 struct capture {
     int layer = 0, stage = 0;
     std::string prefix;
@@ -112,6 +142,8 @@ struct capture {
     bool want_moe = false;
     bool want_out = false;
     bool mid = false;              // the stream between the attention block and the feed-forward block is dumped as "stream_mid" (the arch's mid_nodes)
+    bool entry = false;            // the additive base of the attention output is dumped as "stream_entry" (optiq_entry nodes of the graph)
+    bool entry_required = false;   // the layer is not a block start: the graph must show the base on every visit
     bool hcw = false;              // hyper-connections: the weights the two blocks of the layer are written into the streams with, "hc_post_w.0" and ".1"
     std::map<std::string, int> occ;    // how many times a node of this name was evaluated in this batch (the arch's nodes that a layer has twice)
     const optiq_owned_array<float> * inject = nullptr;
@@ -120,16 +152,28 @@ struct capture {
     optiq_streams * out = nullptr;
     size_t out_first = 0, out_count = 0, out_tokens = 0;
     bool out_seen = false;
+    // a looped core: its exit state is captured (optiq_export_* nodes) into these, one entry per sequence, like the carried streams
+    bool export_out = false;
+    size_t export_size = 0;       // the sequences of the sample set: one entry per sequence in every captured stream
+    std::map<std::string, optiq_streams> export_streams;
+    std::map<std::string, optiq_deltas> export_deltas;
+    bool export_reference = false; // final Q capture: replace saved vanilla exit with Q and form Q-V
     // how many times a dump was taken in this batch; a weight a graph uses `visits` times (the core layers of a looped model run
     // once per pass, with the same weights) is dumped on every use
     std::map<std::string, int> seen;
     int visits = 1;
+    bool fold_group = false, fold_dense = false;
+    struct route_pending { optiq_buffer<float> x, c; std::vector<int32_t> ids; int64_t width = 0, slots = 0, tokens = 0, coeff_slots = 0, coeff_tokens = 0; };
+    std::map<int, route_pending> pending;
+    std::string route_name;
+    std::unordered_map<uint64_t, size_t> route_rows;
+
     // a looped model: the nodes of the later passes are named after the cache slot (n_phys and up), not the layer
     int n_phys = 0, loop_start = 0, loop_end = 0;
     // weights fed by the same graph node (and the same routing) share one dump object; by_ptr is per batch (the graph
     // nodes are rebuilt)
-    struct first { std::string name; const ggml_tensor * ids; int64_t g2 = 1, g3 = 1; };
-    std::map<const ggml_tensor *, first> by_ptr;
+    struct first { std::string name; const ggml_tensor * ids; int64_t g2 = 1, g3 = 1; int visit = 0; };
+    std::map<std::pair<const ggml_tensor *, int>, first> by_ptr;
     // the dumps a stage needs; when all of them were seen in a batch the graph is stopped there (the observer returns
     // false, ggml aborts the rest of the layer); not while the layer output is wanted
     std::set<std::string> want;
@@ -140,11 +184,23 @@ struct capture {
 
 static capture C;
 
+// A second capture of the same decode, with its own state and dumps: the vanilla inputs of the folded writer that follows a
+// stage of the layer, taken in the vanilla decode of that stage (both see the layer on its bf16 weights, from the vanilla
+// stream), so the writer needs no vanilla decode of its own. The injection of the streams, the carried output and the exit
+// of the core belong to the primary capture alone. While a side_swap lives, C is the side capture.
+static capture * side = nullptr;
+struct side_swap {
+    side_swap() { std::swap(C, *side); }
+    ~side_swap() { std::swap(C, *side); }
+    side_swap(const side_swap &) = delete;
+    side_swap & operator=(const side_swap &) = delete;
+};
+
 static const optiq_arch * A = nullptr;          // the architecture of the loaded model (its stages and graph nodes)
 
 // true when the stage has everything it needs from this batch: the graph can stop
 static bool stage_done() {
-    if (C.want_out || C.want.empty()) {
+    if (C.want_out || C.export_out || !C.pending.empty() || C.want.empty()) {
         return false;
     }
     for (const auto & k : C.want) {
@@ -156,8 +212,30 @@ static bool stage_done() {
     return true;
 }
 
-static std::vector<uint8_t> raw(const ggml_tensor * t) {
-    std::vector<uint8_t> b(ggml_nbytes(t));
+// both captures of the decode have what they need from it
+static bool captures_done() {
+    if (!stage_done()) return false;
+    if (!side) return true;
+    side_swap s;
+    return stage_done();
+}
+
+// what a batch must have produced for a capture: every wanted dump on every visit, and no routed input without its
+// router weights (a missing one is a wrong graph or a wrong expectation, not something to go on with)
+static void check_batch() {
+    for (const auto & k : C.want) {
+        const auto s = C.seen.find(k);
+        if (s == C.seen.end() || s->second < C.visits) {
+            throw std::runtime_error("layer " + std::to_string(C.layer) + " stage " + std::to_string(C.stage) + ": " + k +
+                                     " was captured " + std::to_string(s == C.seen.end() ? 0 : s->second) + " of " + std::to_string(C.visits) + " times in a batch");
+        }
+    }
+    if (!C.pending.empty()) throw std::runtime_error("unpaired loop routing capture");
+    C.route_rows.clear();
+}
+
+static optiq_buffer<uint8_t> raw(const ggml_tensor * t) {
+    optiq_buffer<uint8_t> b(ggml_nbytes(t));
     ggml_backend_tensor_get(t, b.data(), 0, b.size());
     return b;
 }
@@ -177,9 +255,45 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
         d->C = width > 0 ? width : a->ne[0];
         d->ne1 = a->ne[1];
         d->half = half;
+        d->segmented_reference = half && token_stride > 1 && !C.paired;
     }
     const optiq_capture_layout layout(*a, g2, g3);
     const size_t old = d->captured, elements = layout.elements();
+    // a folded writer: its inputs are summed over the visits (the errors of the visits add up at the exit of the core); the base
+    // it writes onto is the one of the last visit, which holds what the earlier visits left: what the summed output takes back
+    const bool base = key == "stream_mid" || key == "stream_entry";
+    if (C.fold_dense || (C.fold_group && base)) {
+        if (d->C <= 0) throw std::runtime_error("invalid dense loop fold width: " + key);
+        if (g2 != 1 || g3 != 1 || token_stride > 1 || !C.out_count || elements % C.out_count)
+            throw std::runtime_error("invalid dense loop fold layout: " + key);
+        const size_t per_seq = elements / C.out_count;
+        if (per_seq % d->C || C.out_first > SIZE_MAX / per_seq || C.out_count > SIZE_MAX / per_seq - C.out_first)
+            throw std::runtime_error("invalid dense loop fold extent: " + key);
+        if (base && n_seen < C.visits) return;
+        const size_t offset = C.out_first * per_seq;
+        const bool first = base || n_seen == 1;
+        d->captured = offset + elements;
+        d->sequence_length = int(per_seq / d->C);
+        C.writer->snapshot(ggml_nbytes(a), [&](void * dst) { ggml_backend_tensor_get(a, dst, 0, ggml_nbytes(a)); },
+            [d, layout, offset, elements, first](const void * src) {
+                if (first) {
+                    if (d->X.size() != offset) throw std::runtime_error("noncontiguous dense loop fold");
+                    d->X.resize_uninitialized(offset + elements);
+                } else if (d->X.size() != offset + elements) throw std::runtime_error("dense loop fold visit shape changed");
+                optiq_owned_array<float> packed;
+                const float * v = static_cast<const float *>(src);
+                if (!layout.direct) {
+                    packed = optiq_owned_array<float>(elements);
+                    layout.pack(packed.data(), src, 0, size_t(layout.rows()));
+                    v = packed.data();
+                }
+                float * dst = d->X.data() + offset;
+                par_range(elements, [&](size_t b, size_t e) {
+                    for (size_t i = b; i < e; ++i) { if (first) dst[i] = v[i]; else dst[i] += v[i]; }
+                });
+            });
+        return;
+    }
     if (g2 * g3 > 1) {
         d->nu = 1;
         d->slot_routing = true;
@@ -200,7 +314,7 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
     const size_t reserve = elements * C.n_batches * visits;
     d->captured += elements;
     std::shared_ptr<const optiq_dump> paired;
-    const auto * pairs = key == "stream_mid" || key.compare(0, 12, "hc_residual.") == 0 ? C.paired_stream : C.paired;
+    const auto * pairs = key == "stream_mid" || key == "stream_entry" || key.compare(0, 12, "hc_residual.") == 0 ? C.paired_stream : C.paired;
     if (half && pairs) {
         const auto it = pairs->mem.find(key);
         if (it != pairs->mem.end()) paired = it->second;
@@ -228,10 +342,62 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
         });
 }
 
+// Each batch owns a sparse union of (physical token, expert) rows. No visit axis.
+static void fold_route(int visit, const std::string & name) {
+    auto & p = C.pending.at(visit);
+    if (p.x.empty() || p.c.empty()) return;
+    if (!C.out_count || !C.out_tokens || C.out_count > SIZE_MAX / C.out_tokens)
+        throw std::runtime_error("invalid folded batch geometry");
+    const size_t nt = C.out_count * C.out_tokens;
+    if (p.tokens <= 0 || size_t(p.tokens) != nt || p.slots <= 0 ||
+        p.coeff_tokens != p.tokens || p.coeff_slots != p.slots ||
+        size_t(p.slots) > SIZE_MAX / nt || p.ids.size() != nt * size_t(p.slots))
+        throw std::runtime_error("folded routing geometry mismatch");
+    if (p.ids.size() != p.c.size() || p.width <= 0 ||
+        size_t(p.width) > SIZE_MAX / p.ids.size() || p.x.size() != p.ids.size() * size_t(p.width))
+        throw std::runtime_error("invalid folded expert capture");
+    auto & d = C.D->mem[name];
+    if (!d) { d = std::make_shared<optiq_dump>(); d->C = p.width; d->nu = 1; d->slot_routing = true; }
+    if (d->C != p.width) throw std::runtime_error("expert width changed");
+    const size_t nu = size_t(p.slots);
+    const size_t width = size_t(p.width);
+    const float * x = static_cast<const optiq_buffer<float> &>(p.x).data();
+    const float * c = static_cast<const optiq_buffer<float> &>(p.c).data();
+    // Resolve sparse rows on the capture thread: append and mutable data()
+    // may allocate or detach storage. Workers only touch stable payload pointers.
+    // Keep all slots of a token together, including duplicate expert IDs.
+    const size_t tile_tokens = std::max<size_t>(1, 4096 / nu);
+    const size_t min_tokens = std::max<size_t>(1, (size_t(1) << 16) / (nu * width));
+    std::vector<float *> destinations(std::min(nt, tile_tokens) * nu);
+    for (size_t t0 = 0; t0 < nt; ) {
+        const size_t count = std::min(tile_tokens, nt - t0);
+        for (size_t j = 0; j < count * nu; ++j) {
+            const size_t i = t0 * nu + j;
+            const size_t token = C.out_first * C.out_tokens + i / nu;
+            if (token > INT32_MAX || p.ids[i] < 0) throw std::runtime_error("loop routing index overflow");
+            auto & expert = d->experts[p.ids[i]];
+            const uint64_t key = (uint64_t(uint32_t(token)) << 32) | uint32_t(p.ids[i]);
+            auto ins = C.route_rows.try_emplace(key, expert.tokens.size());
+            destinations[j] = ins.second ? expert.append(int32_t(token), width) : expert.row(ins.first->second, width);
+        }
+        par_range(count, [&](size_t b, size_t e) {
+            for (size_t j = b * nu; j < e * nu; ++j) {
+                const size_t i = t0 * nu + j;
+                float * dst = destinations[j];
+                const float * src = x + i * width;
+                const float weight = c[i];
+                for (size_t k = 0; k < width; ++k) dst[k] += weight * src[k];
+            }
+        }, min_tokens);
+        t0 += count;
+    }
+    C.pending.erase(visit);
+}
+
 // the router's choice of every token of the batch, compact [tokens][n_used]
 static void dump_ids(const std::string & key, const ggml_tensor * ids) {
     auto & d = C.D->mem[key];
-    const std::vector<uint8_t> b = raw(ids);
+    const optiq_buffer<uint8_t> b = raw(ids);
     const int64_t nu = ids->ne[0], nt = ids->ne[1];
     d->nu = nu;
     const size_t old = d->ids.size();
@@ -314,6 +480,51 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
         }
         return true;
     }
+    // the state a looped core leaves (optiq_export_out, optiq_export_blk<j>): the output of its last visit and the block
+    // vector of its last pass, laid out as the carried streams (one entry per sequence of the batch)
+    if (C.export_out && !strncmp(t->name, "optiq_export_", 13)) {
+        const auto it = C.export_streams.find(t->name);
+        if (it == C.export_streams.end()) return false; // not needed by suffix
+        if (ask) return true;
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !C.out_count ||
+            ggml_nelements(t) <= 0 || size_t(ggml_nelements(t)) % C.out_count) {
+            C.error = "invalid core exit shape"; return false;
+        }
+        if (++C.seen[t->name] != 1) { C.error = "duplicate core export"; return false; }
+        auto * out = &it->second;
+        const size_t first = C.out_first, count = C.out_count;
+        const size_t per_seq = size_t(ggml_nelements(t)) / count;
+        auto * delta = C.export_reference ? &C.export_deltas.at(t->name) : nullptr;
+        const size_t total = C.export_size;
+        C.writer->snapshot(ggml_nbytes(t), [&](void * dst) { ggml_backend_tensor_get(t, dst, 0, ggml_nbytes(t)); },
+            [out, delta, first, count, per_seq, total](const void * src) {
+                const float * v = static_cast<const float *>(src);
+                if (delta) {
+                    delta->prepare(total, per_seq);
+                    for (size_t k = 0; k < count; ++k) {
+                        auto & saved_v = out->at(first + k);
+                        if (saved_v.size() != per_seq) throw std::runtime_error("core export Q/V shape mismatch");
+                        auto * d = delta->sequence(first + k);
+                        float * state = saved_v.data();
+                        const float * q = v + k * per_seq;
+                        par_range(per_seq, [&](size_t b, size_t e) {
+                            for (size_t i = b; i < e; ++i) {
+                                d[i] = float_to_bf16(q[i] - state[i]);
+                                state[i] = q[i];
+                            }
+                        });
+                    }
+                    delta->ready_sequences = first + count;
+                } else {
+                    for (size_t k = 0; k < count; ++k) {
+                        auto & q = out->at(first + k);
+                        q.resize_uninitialized(per_seq);
+                        std::memcpy(q.data(), v + k * per_seq, per_seq * sizeof(float));
+                    }
+                }
+            });
+        return true;
+    }
     for (const auto & direct : C.direct) {
         if (!node_of_layer(t->name, direct.node)) continue;
         if (ask) return true;
@@ -338,12 +549,26 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
             if (ask) {
                 return true;
             }
-            if (C.occ[mn]++ == 0 && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) {        // the first one of the layer (a hc graph has a second after the feed-forward block)
+            // the first one of the layer (a hc graph has a second after the feed-forward block); a looped layer has one per
+            // visit and every one is dumped (dump_node stops at the visits of the layer)
+            if ((C.visits > 1 || C.occ[mn]++ == 0) && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) {
                 // the rows of the dump are tokens: with hyper-connections the node is [n_embd, hc, tokens], a token is all its streams
                 dump_node("stream_mid", t, C.half, 1, 1, 0, ggml_nelements(t) / t->ne[ggml_n_dims(t) - 1]);
             }
             return !stage_done();
         }
+    }
+    // the additive base the attention output of the layer is written onto (inkling2: the stream before its mix and the loop
+    // controls), on every visit of the layer (a folded writer keeps the last one, dump_node); absent on a block start, where the
+    // earlier stream is not written onto
+    if (C.entry && node_of_layer(t->name, A->entry_node)) {
+        if (ask) {
+            return true;
+        }
+        if (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) {
+            dump_node("stream_entry", t, C.half, 1, 1, 0, ggml_nelements(t) / t->ne[ggml_n_dims(t) - 1]);
+        }
+        return !stage_done();
     }
     if (C.hcw && !A->hc_weight_node.empty() && node_of_layer(t->name, A->hc_weight_node)) {
         if (ask) {
@@ -377,7 +602,35 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
         }
         const bool weighted = is_weights;
         const ggml_tensor * a = weighted ? t->src[1] : t;
+        if (weighted && C.fold_group) {
+            // ffn_moe_weighted is MUL([channel, slot, token], [1, slot, token]).
+            // Contiguity alone does not establish these axes.
+            if (t->op != GGML_OP_MUL || !a || a->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(a) || a->ne[0] != 1 || a->ne[1] <= 0 ||
+                a->ne[2] <= 0 || a->ne[3] != 1 || !C.out_count || !C.out_tokens ||
+                C.out_count > SIZE_MAX / C.out_tokens ||
+                size_t(a->ne[2]) != C.out_count * C.out_tokens ||
+                t->ne[1] != a->ne[1] || t->ne[2] != a->ne[2] || t->ne[3] != 1)
+                throw std::runtime_error("invalid folded routing coefficient geometry");
+        }
         if (a->type == GGML_TYPE_F32 && ggml_is_contiguous(a)) {
+            if (weighted && C.fold_group) {
+                const int visit = C.seen["moe_weights"]++;
+                if (visit >= C.visits) throw std::runtime_error("extra router visit");
+                auto & p = C.pending[visit];
+                p.coeff_slots = a->ne[1]; p.coeff_tokens = a->ne[2];
+                p.c.resize_uninitialized(ggml_nelements(a));
+                ggml_backend_tensor_get(a,p.c.data(),0,p.c.size()*sizeof(float));
+                fold_route(visit,C.route_name);
+                return !stage_done();
+            }
+            if (weighted && C.visits > 1 && C.seen["moe_weights"] < C.visits) {
+                const size_t nt = C.out_count * C.out_tokens;
+                const size_t first = C.out_first * C.out_tokens;
+                if (!nt || first + nt > INT32_MAX || ggml_nelements(a) % nt)
+                    throw std::runtime_error("invalid loop routing token layout");
+                for (size_t i = 0; i < nt; ++i) C.D->loop_tokens.push_back(int32_t(first + i));
+            }
             dump_node(weighted ? "moe_weights" : "shexp_gate", a);
         }
         return !stage_done();
@@ -403,16 +656,67 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
         return true;
     }
     const ggml_tensor * ids_t = t->op == GGML_OP_MUL_MAT_ID ? t->src[2] : nullptr;
-    const auto same = C.by_ptr.find(a);
+    if (C.fold_group && ids_t) {
+        const int visit = C.seen[name]++;
+        auto & p = C.pending[visit];
+        const optiq_capture_layout layout(*a,1,1);
+        if (ids_t->type != GGML_TYPE_I32 || ids_t->ne[0]<=0 || ids_t->ne[1]<=0 ||
+            !C.out_count || !C.out_tokens || C.out_count > SIZE_MAX / C.out_tokens ||
+            size_t(ids_t->ne[1]) != C.out_count * C.out_tokens ||
+            ids_t->ne[2]!=1 || ids_t->ne[3]!=1 ||
+            a->ne[1]!=ids_t->ne[0] || a->ne[2]!=ids_t->ne[1] || a->ne[3]!=1)
+            throw std::runtime_error("incompatible routed input geometry");
+        p.width=a->ne[0]; p.slots=ids_t->ne[0]; p.tokens=ids_t->ne[1];
+        p.x.resize_uninitialized(layout.elements());
+        if (layout.direct) ggml_backend_tensor_get(a,p.x.data(),0,ggml_nbytes(a));
+        else {
+            optiq_buffer<uint8_t> bytes;
+            bytes.resize_uninitialized(ggml_nbytes(a));
+            ggml_backend_tensor_get(a,bytes.data(),0,bytes.size());
+            layout.pack(p.x.data(),bytes.data(),0,layout.rows());
+        }
+        const auto ib=raw(ids_t);
+        for (int64_t t=0;t<p.tokens;++t) for (int64_t k=0;k<p.slots;++k) {
+            int32_t id; memcpy(&id,ib.data()+t*ids_t->nb[1]+k*ids_t->nb[0],sizeof(id)); p.ids.push_back(id);
+        }
+        fold_route(visit,name);
+        return !stage_done();
+    }
+    const int64_t g2 = ids_t ? 1 : w->ne[2], g3 = ids_t ? 1 : w->ne[3];
+    // Inkling2 uses inputs[0] for q/rel/sink/gate, inputs[1] for k/k_conv_proj,
+    // and inputs[2] for v/v_conv_proj on EVERY pass (including controlled passes).
+    // Never merge across these families: q/k/v can alias on pass zero only.
+    auto family = [&](const std::string & n) {
+        if (n.compare(0, C.prefix.size(), C.prefix) != 0) return 0;
+        const auto base = n.substr(C.prefix.size());
+        if (base == "attn_q.weight" || base == "attn_rel.weight" || base == "attn_sink_proj.weight" || base == "attn_gate.weight") return 1;
+        if (base == "attn_k.weight" || base == "attn_k_conv_proj.weight") return 2;
+        if (base == "attn_v.weight" || base == "attn_v_conv_proj.weight") return 3;
+        return 0;
+    };
+    const auto ptr_key = std::make_pair(a, C.visits > 1 ? family(name) : 0);
+    const auto same = C.by_ptr.find(ptr_key);
     const bool paired_alias = !C.paired || (C.paired->mem.count(name) && same != C.by_ptr.end() &&
         C.paired->mem.count(same->second.name) && C.paired->mem.at(name) == C.paired->mem.at(same->second.name));
-    const int64_t g2 = ids_t ? 1 : w->ne[2], g3 = ids_t ? 1 : w->ne[3];
-    if (same != C.by_ptr.end() && same->second.ids == ids_t && paired_alias && same->second.g2 == g2 && same->second.g3 == g3) {
-        C.D->mem[name] = C.D->mem[same->second.name];      // the same node: one dump
+    const int visit = C.seen[name];
+    const bool same_visit = same != C.by_ptr.end() && same->second.visit == visit;
+    const bool loop_alias = C.visits > 1 && family(name) != 0 && same_visit && family(name) == family(same->second.name);
+    const auto existing = C.D->mem.find(name);
+    const bool compatible = same_visit && same->second.ids == ids_t && paired_alias && same->second.g2 == g2 && same->second.g3 == g3;
+    if ((C.visits == 1 || loop_alias) && compatible &&
+        (C.visits == 1 || existing == C.D->mem.end() || existing->second == C.D->mem.at(same->second.name))) {
+        C.D->mem[name] = C.D->mem.at(same->second.name);
         ++C.seen[name];
         return !stage_done();
     }
-    C.by_ptr[a] = { name, ids_t, g2, g3 };
+    // A shared append buffer must never receive a second, different visit.
+    if (C.visits > 1 && existing != C.D->mem.end()) {
+        for (const auto & kv : C.D->mem) {
+            if (kv.first != name && kv.second == existing->second && C.seen[kv.first] > visit)
+                throw std::runtime_error("loop capture alias topology changed: " + name);
+        }
+    }
+    C.by_ptr[ptr_key] = { name, ids_t, g2, g3, visit };
     const auto td = std::chrono::steady_clock::now();
     const int64_t slot_stride = ids_t && a->ne[1] == ids_t->ne[0] ? ids_t->ne[0] : 0;
     dump_node(name, a, C.half, g2, g3, slot_stride);
@@ -424,21 +728,210 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
     return !stage_done();
 }
 
+// With a side capture both see every node, the primary first (it injects the streams). The graph goes on while either of
+// them wants more of it; a capture that did not ask for the node answers with its own state. An error of either stops it
+static bool cb_eval_both(ggml_tensor * t, bool ask) {
+    if (ask) {
+        const bool primary = cb_eval_impl(t, true);
+        side_swap s;
+        return cb_eval_impl(t, true) || primary;
+    }
+    bool go = cb_eval_impl(t, true) ? cb_eval_impl(t, false) : !stage_done();
+    if (!C.error.empty()) return false;
+    side_swap s;
+    go = (cb_eval_impl(t, true) ? cb_eval_impl(t, false) : !stage_done()) || go;
+    return go && C.error.empty();
+}
+
 static bool cb_eval(ggml_tensor * t, bool ask, void *) {
-    try { return cb_eval_impl(t, ask); }
+    try { return side ? cb_eval_both(t, ask) : cb_eval_impl(t, ask); }
     catch (const std::exception & e) { C.error = e.what(); return false; }
     catch (...) { C.error = "capture callback failed"; return false; }
 }
 
-// true when the rows of the tensor had to be padded (the graph of the loaded context has to be built again)
-static bool set_quant(ggml_tensor * t, ggml_type type, const std::vector<uint8_t> & q) {
+// the tensor as it is with rows of `type`, padded to whole blocks (the shape the quantized rows of a tensor have)
+static void quant_shape(ggml_tensor & t, ggml_type type) {
+    t.type  = type;
+    t.ne[0] = (t.ne[0] + ggml_blck_size(type) - 1) / ggml_blck_size(type) * ggml_blck_size(type);
+    t.nb[0] = ggml_type_size(type);
+    t.nb[1] = ggml_row_size(type, t.ne[0]);
+    t.nb[2] = t.nb[1] * t.ne[1];
+    t.nb[3] = t.nb[2] * t.ne[2];
+}
+
+// Layer residency. The weights stay where the model loaded them (host memory: the mapping of the file); the tensors of the
+// layers a context builds are moved to a device buffer of their own for as long as a context builds them, so the device
+// holds the layer being searched (a looped core: the core), not the model. A tensor that gets quantized rows has room for
+// them next to its loaded bytes (dual): the way to the vanilla tensor and back only points it at one or the other, nothing
+// crosses the bus. The room is sized for the rows, so a source smaller than its target (MXFP4 under q4_K) fits. A layer
+// leaves the device when no context builds it any more; a tensor that holds quantized rows by then goes back to its loaded
+// state, and its rows are installed again from <out>/<name>.q (pending) if a later context builds the layer.
+struct optiq_residency {
+    struct entry {
+        ggml_backend_buffer_t host_buffer = nullptr;
+        void * host_data = nullptr;
+        ggml_type type = GGML_TYPE_F32;        // the tensor as loaded
+        int64_t ne0 = 0;
+        size_t nb[4] = { 0, 0, 0, 0 };
+        char * orig = nullptr;                 // the loaded bytes on the device
+        size_t orig_room = 0;
+        char * quant = nullptr;                // the room of the quantized rows; null: they go over the loaded bytes
+        size_t quant_room = 0;
+        ggml_type quant_type = GGML_TYPE_COUNT; // what the quant room holds (GGML_TYPE_COUNT: nothing yet)
+        size_t quant_bytes = 0;
+    };
+    struct pending_rows { ggml_type type; std::string dir; };
+    bool enabled = false;
+    std::vector<ggml_backend_dev_t> devices;               // the GPUs, in the order of the model's devices
+    std::function<ggml_backend_dev_t(int)> home;           // the device llama gave a layer (its cache is there)
+    size_t margin = size_t(1) << 30;                       // what a device keeps free for the graph, the cache and the search
+    std::map<int, std::vector<ggml_tensor *>> by_layer;    // the tensors blk.<L>.* of every layer
+    std::map<const ggml_tensor *, ggml_type> quant_types;  // the type of the rows a tensor may get: the size of its quant room
+    std::map<int, std::vector<ggml_backend_buffer_t>> buffers;   // the layers on the devices (a buffer per device a layer uses)
+    std::map<const ggml_tensor *, entry> entries;
+    std::map<std::string, pending_rows> pending;           // rows to install when the layer of the tensor is built again
+    std::string out;                                       // where the rows of a tensor that leaves the device are
+
+    entry * find(const ggml_tensor * t) { const auto it = entries.find(t); return it == entries.end() ? nullptr : &it->second; }
+    bool dual(const ggml_tensor * t) { const entry * e = find(t); return e && e->quant; }
+
+    void evict(int layer) {
+        for (ggml_tensor * t : by_layer[layer]) {
+            const entry * e = find(t);
+            if (!e) continue;
+            if (t->type != e->type || t->ne[0] != e->ne0) pending[t->name] = { t->type, out };
+            t->type = e->type; t->ne[0] = e->ne0;
+            for (int i = 0; i < 4; ++i) t->nb[i] = e->nb[i];
+            t->buffer = e->host_buffer; t->data = e->host_data;
+            entries.erase(t);
+        }
+        const auto b = buffers.find(layer);
+        if (b != buffers.end()) {
+            for (ggml_backend_buffer_t buf : b->second) ggml_backend_buffer_free(buf);
+            buffers.erase(b);
+        }
+    }
+
+    // The tensors of a layer go to the device llama gave the layer (its cache and the rest of its graph are there); what does
+    // not fit there goes, the largest tensor first, to the device with the most room left: a layer larger than one device
+    // (the experts of a big MoE layer) is spread over them, the graph moves the activations between them.
+    void admit(int layer) {
+        if (buffers.count(layer)) return;
+        struct plan { ggml_tensor * t; size_t orig = 0, quant = 0; int device = -1; };
+        std::vector<plan> plans;
+        for (ggml_tensor * t : by_layer[layer]) {
+            // only what the model holds in host memory, as one plain tensor (a view or a split tensor stays where it is)
+            if (!t->buffer || !ggml_backend_buffer_is_host(t->buffer) || t->view_src || t->extra) continue;
+            plans.push_back({ t });
+        }
+        if (plans.empty()) return;
+        const int nd = (int) devices.size();
+        int home_device = 0;
+        if (home) for (int d = 0; d < nd; ++d) if (devices[d] == home(layer)) home_device = d;
+        std::vector<size_t> left(nd);
+        for (int d = 0; d < nd; ++d) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(devices[d], &free, &total);
+            left[d] = free > margin ? free - margin : 0;
+        }
+        auto sizes = [&](plan & p, int d) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(devices[d]);
+            const size_t align = ggml_backend_buft_get_alignment(buft);
+            p.orig = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, p.t), align);
+            p.quant = 0;
+            const auto qt = quant_types.find(p.t);
+            if (qt != quant_types.end()) { ggml_tensor shaped = *p.t; quant_shape(shaped, qt->second); p.quant = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, &shaped), align); }
+        };
+        // with the rooms of the quantized rows next to the loaded ones if the devices have them, else one room per tensor
+        bool dual_rooms = true;
+        auto assign = [&](bool dual) {
+            std::vector<size_t> room = left;
+            std::sort(plans.begin(), plans.end(), [](const plan & a, const plan & b) { return ggml_nbytes(a.t) > ggml_nbytes(b.t); });
+            for (plan & p : plans) {
+                sizes(p, home_device);
+                const size_t need = dual ? p.orig + p.quant : std::max(p.orig, p.quant);
+                int d = home_device;
+                if (room[d] < need) d = int(std::max_element(room.begin(), room.end()) - room.begin());
+                if (room[d] < need) return false;
+                p.device = d;
+                room[d] -= need;
+            }
+            return true;
+        };
+        if (!assign(true)) {
+            dual_rooms = false;
+            if (!assign(false)) throw std::runtime_error("layer " + std::to_string(layer) + " does not fit the devices");
+            LOG_WRN("layer %d: no room for the quantized rows next to the loaded ones: the vanilla tensors are copied back and forth\n", layer);
+        }
+        const size_t away = std::count_if(plans.begin(), plans.end(), [&](const plan & p) { return p.device != home_device; });
+        if (away) LOG_INF("layer %d: %zu of its %zu tensors do not fit %s and go to the other devices\n", layer, away, plans.size(),
+                          ggml_backend_dev_name(devices[home_device]));
+        auto & bufs = buffers[layer];
+        for (int d = 0; d < nd; ++d) {
+            size_t bytes = 0;
+            for (plan & p : plans) if (p.device == d) { sizes(p, d); bytes += dual_rooms ? p.orig + p.quant : std::max(p.orig, p.quant); }
+            if (!bytes) continue;
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(devices[d]), bytes);
+            if (!buf) throw std::runtime_error("layer " + std::to_string(layer) + ": cannot allocate " + std::to_string(bytes >> 20) +
+                                               " MiB on " + ggml_backend_dev_name(devices[d]));
+            ggml_backend_buffer_clear(buf, 0);          // the padding of the rows reads zeros
+            bufs.push_back(buf);
+            char * at = static_cast<char *>(ggml_backend_buffer_get_base(buf));
+            for (const plan & p : plans) {
+                if (p.device != d) continue;
+                entry e;
+                ggml_tensor * t = p.t;
+                e.host_buffer = t->buffer; e.host_data = t->data;
+                e.type = t->type; e.ne0 = t->ne[0];
+                for (int i = 0; i < 4; ++i) e.nb[i] = t->nb[i];
+                e.orig = at; e.orig_room = dual_rooms ? p.orig : std::max(p.orig, p.quant);
+                at += e.orig_room;
+                if (dual_rooms && p.quant) { e.quant = at; e.quant_room = p.quant; at += p.quant; }
+                t->buffer = buf; t->data = e.orig;
+                ggml_backend_tensor_set(t, e.host_data, 0, ggml_nbytes(t));
+                entries[t] = e;
+            }
+        }
+    }
+
+    // the device holds exactly the layers of `layers`
+    void place(const std::set<int> & layers) {
+        std::vector<int> leave;
+        for (const auto & kv : buffers) if (!layers.count(kv.first)) leave.push_back(kv.first);
+        for (int l : leave) evict(l);
+        for (int l : layers) admit(l);
+    }
+
+    void release() {
+        std::vector<int> all;
+        for (const auto & kv : buffers) all.push_back(kv.first);
+        for (int l : all) evict(l);
+    }
+};
+static optiq_residency g_res;
+
+// true when the rows of the tensor had to be padded (the graph of the loaded context has to be built again). `reinstall`: the
+// rows are the ones the tensor got last (the way back from the vanilla tensor), a quant room that holds them is only pointed at
+static bool set_quant(ggml_tensor * t, ggml_type type, const optiq_buffer<uint8_t> & q, bool reinstall = false) {
+    auto * e = g_res.find(t);
+    if (!e && g_res.enabled && t->buffer && ggml_backend_buffer_is_host(t->buffer))
+        throw std::logic_error(std::string(t->name) + ": quantized rows for a tensor whose layer is not on the device");
+    // a tensor in the buffer the model loaded it into is written over in place: the rows must fit the room it has there
+    static std::map<const ggml_tensor *, size_t> in_place;
+    if (!e && !in_place.count(t)) in_place[t] = ggml_backend_buffer_get_alloc_size(t->buffer, t);
     const int64_t ne0_before = t->ne[0];
-    t->type  = type;
-    t->ne[0] = (t->ne[0] + ggml_blck_size(type) - 1) / ggml_blck_size(type) * ggml_blck_size(type);   // rows padded to whole blocks
-    t->nb[0] = ggml_type_size(type);
-    t->nb[1] = ggml_row_size(type, t->ne[0]);
-    t->nb[2] = t->nb[1] * t->ne[1];
-    t->nb[3] = t->nb[2] * t->ne[2];
+    quant_shape(*t, type);
+    const size_t room = e ? (e->quant ? e->quant_room : e->orig_room) : in_place.at(t);
+    if (q.size() != ggml_nbytes(t) || q.size() > room)
+        throw std::runtime_error(std::string(t->name) + ": " + std::to_string(q.size()) + " bytes of " + ggml_type_name(type) +
+                                 " rows for a room of " + std::to_string(room) + (e ? "" : " (the source type is smaller than the target: run with layer residency)"));
+    if (e) {
+        t->data = e->quant ? e->quant : e->orig;
+        if (e->quant) {
+            if (reinstall && e->quant_type == type && e->quant_bytes == q.size()) return t->ne[0] != ne0_before;
+            e->quant_type = type; e->quant_bytes = q.size();
+        }
+    }
     ggml_backend_tensor_set(t, q.data(), 0, q.size());
     return t->ne[0] != ne0_before;
 }
@@ -449,8 +942,9 @@ static void save_dumps(const optiq_dumps & D, const std::string & dir) {
     std::map<const optiq_dump *, std::string> first;
     auto put = [](const std::string & path, const void * p, size_t n, const char * mode) {
         FILE * f = fopen(path.c_str(), mode);
-        fwrite(p, 1, n, f);
-        fclose(f);
+        if (!f) throw std::system_error(errno, std::generic_category(), path);
+        const bool ok = fwrite(p, 1, n, f) == n;
+        if (fclose(f) != 0 || !ok) throw std::runtime_error("cannot write " + path);
     };
     for (const auto & kv : D.mem) {
         const std::string pfx = dir + "/ad." + kv.first;
@@ -593,14 +1087,38 @@ static int main_impl(int argc, char ** argv) {
     }
     const int seq_len = params.n_ctx;                  // tokens of a sequence, BOS included
     g_seq_len = seq_len;
-    // `par` sequences per decode: one unified cache, a sequence id each, the whole batch in one ubatch
+    // `par` sequences per decode, a sequence id each, the whole batch in one ubatch (the sequences are of one length: the equal
+    // split takes them all, in order). Every sequence has a cache of its own, as a sequence has when the model runs: its
+    // attention is the flash attention of inference over its own cells (a unified cache attends over the cells of all of them
+    // through a mask, as the attention over the rows of a sequence exists only for one query per sequence)
     params.n_parallel = par;
-    params.kv_unified = true;
+    params.kv_unified = false;
     params.n_ctx = seq_len * par;
     params.n_batch = params.n_ubatch = params.n_ctx;
     params.warmup = false;
     params.cb_eval = cb_eval;
     params.cb_eval_user_data = nullptr;
+    // Layer residency (OPTIQ_RESIDENT=0: the whole model on the devices, as llama places it): the tensors of the layers stay in
+    // host memory, mapped from the file, and the layers a graph builds go to the devices for as long as it builds them. llama
+    // spreads the layers over the GPUs as usual (the cache of a layer, the device its tensors go to first); the output head,
+    // which no graph builds, stays on the host. The weights are not repacked for the CPU (the device copy is taken from the
+    // bytes as the file has them: the model runs on its own types and the stock kernels)
+    const char * resident_env = getenv("OPTIQ_RESIDENT");
+    g_res.enabled = !(resident_env && !strcmp(resident_env, "0"));
+    if (g_res.enabled) {
+        if (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides.front().pattern) {
+            LOG_ERR("layer residency places the tensors itself: drop -ot / --override-tensor, or run with OPTIQ_RESIDENT=0\n");
+            return 1;
+        }
+        static const char * const host_tensors[] = { "^blk\\.", "^output\\." };
+        params.tensor_buft_overrides.clear();
+        for (const char * pattern : host_tensors) params.tensor_buft_overrides.push_back({ pattern, ggml_backend_cpu_buffer_type() });
+        params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+        params.n_gpu_layers = -2;                          // every layer on a GPU: its cache and its compute
+        params.fit_params = false;
+        params.no_extra_bufts = true;
+        params.no_op_offload = true;                       // a graph only builds resident layers: nothing to offload per op
+    }
 
     setenv("QS_START", "0", 1);
     setenv("QS_STOP", "-1", 1);
@@ -678,6 +1196,7 @@ static int main_impl(int argc, char ** argv) {
             return 1;
         }
         optiq_set_arch(A);
+        g_block_size = A->blocks ? (int) model->hparams.attn_res_block_size : 0;
         if (quantize && !imatrix_file.empty()) {
             // the importance matrix of the calibration text, from llama-imatrix on the same text and chunks: the start of the
             // search of every K-quant is then the stock quantizer's own start of the tensor
@@ -721,16 +1240,45 @@ static int main_impl(int argc, char ** argv) {
             LOG_INF("%zu tensors of the source are not larger than their target: they are searched in their own type\n", native);
         }
     }
+    struct residency_release { ~residency_release() { g_res.release(); g_res.enabled = false; } } residency_guard;
+    if (g_res.enabled) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) g_res.devices.push_back(d);
+        }
+        if (g_res.devices.empty()) {
+            LOG_ERR("layer residency needs a GPU: none found; run with OPTIQ_RESIDENT=0\n");
+            return 1;
+        }
+        g_res.home = [model](int il) { return model->dev_layer(il); };
+        g_res.out = out;
+        if (const char * m = getenv("OPTIQ_RESIDENT_MARGIN_MB")) g_res.margin = size_t(std::max(0LL, atoll(m))) << 20;   // the room a device keeps free
+        for (const auto & kv : tmap) {
+            int layer = -1;
+            if (sscanf(kv.first.c_str(), "blk.%d.", &layer) != 1) continue;
+            g_res.by_layer[layer].push_back(kv.second);
+        }
+        // the tensors that may get quantized rows: those of the stages that the search does, and those of method rows
+        for (const auto & kv : tmap) {
+            const auto rows = rows_types.find(kv.first);
+            if (rows != rows_types.end()) { g_res.quant_types[kv.second] = ggml_type(rows->second); continue; }
+            if (!optiq_wanted(kv.first)) continue;
+            for (const auto & stage : A->stages) for (const auto & w : stage.weights) {
+                int layer = -1;
+                if (sscanf(kv.first.c_str(), "blk.%d.", &layer) == 1 && kv.first == "blk." + std::to_string(layer) + "." + w + ".weight")
+                    g_res.quant_types[kv.second] = ggml_type(optiq_type_of(kv.first));
+            }
+        }
+        LOG_INF("layer residency on %zu GPUs: the weights stay in host memory, the layers of a graph go to their devices while it is built\n",
+                g_res.devices.size());
+    }
 
-    // The vanilla reference needs a layer to be a function of the stream that enters it alone: not a looped model (the core layers run from the
-    // embeddings), not attention residuals over blocks (they read the inputs of earlier blocks), not a layer that reads the cache of an earlier one
+    // The vanilla reference needs a layer to be a function of the stream that enters it alone (and of the inputs of the block starts, which are
+    // kept with their distances): not a looped model (the core layers run from the embeddings), not a layer that reads the cache of an earlier one
     bool use_ref = vanilla_ref && quantize;
     if (use_ref) {
         std::string why;
-        char b[32];
         if (A->replay_prefix) why = "the architecture requires its full prefix state (residual-only vanilla injection is not valid)";
-        else if (llama_model_meta_val_str(model, (arch_name_s + ".loop.start").c_str(), b, sizeof(b)) > 0) why = "a looped model";
-        else if (A->blocks && model->hparams.attn_res_block_size > 0) why = "attention residuals over blocks";
         else for (int k = from; k <= to && why.empty(); ++k) if ((int) model->hparams.kv_source(k) < k) why = "a layer reads the cache of an earlier one";
         if (!why.empty()) {
             LOG_WRN("the vanilla reference is off: %s\n", why.c_str());
@@ -738,32 +1286,45 @@ static int main_impl(int argc, char ** argv) {
         }
     }
     // a tensor as the model file has it (type and row widths as the graph reads them, and the bytes), and the rows it holds when it is quantized
-    struct tensor_ref { ggml_type type = GGML_TYPE_F32; int64_t ne0 = 0; size_t nb[4] = { 0, 0, 0, 0 }; std::vector<uint8_t> bytes; };
-    struct tensor_q { ggml_type type = GGML_TYPE_F32; std::vector<uint8_t> bytes; };
+    struct tensor_ref { ggml_type type = GGML_TYPE_F32; int64_t ne0 = 0; size_t nb[4] = { 0, 0, 0, 0 }; optiq_buffer<uint8_t> bytes; };
+    struct tensor_q { ggml_type type = GGML_TYPE_F32; optiq_buffer<uint8_t> bytes; };
+    uint64_t snapshot_bytes = 0, restore_bytes = 0, install_bytes = 0;   // weight traffic over the bus, for the log
     auto snapshot = [&](const ggml_tensor * t) {
         tensor_ref r;
         r.type = t->type; r.ne0 = t->ne[0];
         for (int i = 0; i < 4; ++i) r.nb[i] = t->nb[i];
-        r.bytes = raw(t);
+        if (!g_res.dual(t)) {                              // a resident tensor with a room of its own keeps its loaded bytes on the device
+            r.bytes = raw(t);
+            snapshot_bytes += r.bytes.size();
+        }
         return r;
     };
-    // the way back to the bf16 tensor: its type and strides as they were, its bytes (the buffer is the one it always had: the quantized rows are smaller)
+    // the way back to the vanilla tensor: its type and strides as they were, and its bytes: those it kept on the device, or the
+    // snapshot over the quantized rows (they shared the room)
     auto restore = [&](ggml_tensor * t, const tensor_ref & r) {
         t->type = r.type; t->ne[0] = r.ne0;
         for (int i = 0; i < 4; ++i) t->nb[i] = r.nb[i];
+        if (auto * e = g_res.find(t)) {
+            t->data = e->orig;
+            if (e->quant) return;
+        }
+        if (r.bytes.size() != ggml_nbytes(t)) throw std::logic_error(std::string(t->name) + ": no snapshot of the vanilla tensor");
         ggml_backend_tensor_set(t, r.bytes.data(), 0, r.bytes.size());
+        restore_bytes += r.bytes.size();
     };
     // Only the current layer needs both versions for the vanilla reference.
     std::map<std::string, tensor_ref> layer_ref;
     std::map<std::string, tensor_q> layer_q;
-    auto load_method_rows = [&](const std::string & name, ggml_type type, bool keep_reference) {
+    // the saved rows <dir>/<name>.q of a tensor into the model (their room is checked by set_quant: a resident tensor has room
+    // for rows larger than its source, a tensor in place only for what it had)
+    auto load_method_rows = [&](const std::string & name, ggml_type type, bool keep_reference, const std::string & dir) {
         auto * tensor = tmap.at(name);
         const int64_t width = (tensor->ne[0] + ggml_blck_size(type) - 1) / ggml_blck_size(type) * ggml_blck_size(type);
         const size_t bytes = ggml_row_size(type, width) * size_t(ggml_nelements(tensor) / tensor->ne[0]);
-        const auto source = std::filesystem::path(load_rows) / (name + ".q");
-        if (!std::filesystem::exists(source) || std::filesystem::file_size(source) != bytes || bytes > ggml_nbytes(tensor))
+        const auto source = std::filesystem::path(dir) / (name + ".q");
+        if (!std::filesystem::exists(source) || std::filesystem::file_size(source) != bytes)
             throw std::runtime_error("invalid saved rows: " + source.string());
-        std::vector<uint8_t> rows(bytes);
+        optiq_buffer<uint8_t> rows(bytes);
         std::ifstream f(source, std::ios::binary);
         if (!f.read(reinterpret_cast<char *>(rows.data()), std::streamsize(bytes)))
             throw std::runtime_error("cannot read saved rows: " + source.string());
@@ -776,50 +1337,41 @@ static int main_impl(int argc, char ** argv) {
         done_tensors.push_back({name, ggml_type_name(type), "optiq"});
         return padded;
     };
-    // the saved rows are swapped into the model (after the vanilla prefix of a run that starts above layer 0, which needs the bf16 weights)
-    auto swap_in_saved_rows = [&]() {
+    // The saved rows (--ol-load-rows: the tensors of the layers below --ol-from, and the tensors of method rows on any layer) are
+    // the weights of their tensors from the moment the sweep reaches their layer: every one is pending until then. A layer is
+    // built with the bf16 tensors of the layers after it, as in the search, and the carry of a layer below --ol-from runs it
+    // on its saved rows (and, with the vanilla reference, on its bf16 tensors from the vanilla stream)
     if (!load_rows.empty()) {
         if (from <= 0 && rows_types.empty()) throw std::runtime_error("--ol-load-rows requires --ol-from > 0 or tensors of method rows in the recipe");
-        std::set<std::string> loaded;
+        size_t below = 0;
         for (int L = 0; L < from; ++L) for (const auto & stage : A->stages) for (const auto & base : stage.weights) {
             const std::string name = "blk." + std::to_string(L) + "." + base + ".weight";
-            const auto it = tmap.find(name);
-            if (it == tmap.end() || !optiq_wanted(name) || !loaded.insert(name).second) continue;
-            auto * tensor = it->second;
-            const ggml_type type = ggml_type(optiq_type_of(name));
-            const int64_t width = (tensor->ne[0] + ggml_blck_size(type) - 1) / ggml_blck_size(type) * ggml_blck_size(type);
-            const size_t bytes = ggml_row_size(type, width) * size_t(ggml_nelements(tensor) / tensor->ne[0]);
-            const auto source = std::filesystem::path(load_rows) / (name + ".q");
-            if (std::filesystem::file_size(source) != bytes || bytes > ggml_nbytes(tensor))
-                throw std::runtime_error("invalid saved rows: " + source.string());
-            std::vector<uint8_t> rows(bytes);
-            std::ifstream f(source, std::ios::binary);
-            if (!f.read(reinterpret_cast<char *>(rows.data()), std::streamsize(bytes)))
-                throw std::runtime_error("cannot read saved rows: " + source.string());
-            set_quant(tensor, type, rows);
-            const auto destination = std::filesystem::path(out) / source.filename();
-            if (!std::filesystem::exists(destination) || !std::filesystem::equivalent(source, destination))
-                std::filesystem::copy_file(source, destination, std::filesystem::copy_options::overwrite_existing);
-            done_tensors.push_back({name, ggml_type_name(type), "optiq"});
+            if (!tmap.count(name) || !optiq_wanted(name) || g_res.pending.count(name)) continue;
+            g_res.pending[name] = { ggml_type(optiq_type_of(name)), load_rows };
+            ++below;
         }
-        if (from > 0) LOG_INF("loaded %zu saved tensors from layers 0..%d; carried state will be recomputed with those weights\n", loaded.size(), from - 1);
-        // method: rows, on any layer: the saved rows are the weights of the tensor, the search skips it
-        size_t pasted = 0, deferred = 0;
+        size_t rows = 0;
         for (const auto & kv : rows_types) {
             if (!tmap.count(kv.first)) continue;
-            int tensor_layer = -1;
-            // With an independent vanilla reference, future layers are not read until their turn.
-            // Graphs that revisit earlier layers keep the eager installation path.
-            if (use_ref && sscanf(kv.first.c_str(), "blk.%d.", &tensor_layer) == 1 && tensor_layer >= from && tensor_layer <= to) {
-                ++deferred;
-                continue;
-            }
-            load_method_rows(kv.first, (ggml_type) kv.second, false);
-            ++pasted;
+            g_res.pending[kv.first] = { ggml_type(kv.second), load_rows };
+            ++rows;
         }
-        if (deferred) LOG_INF("method rows: %zu tensors will be loaded on entry to their layer\n", deferred);
-        if (pasted) LOG_INF("method rows: %zu tensors taken from %s as they are\n", pasted, load_rows.c_str());
+        if (below) LOG_INF("saved rows: %zu tensors of layers 0..%d, installed as the sweep carries their layers\n", below, from - 1);
+        if (rows) LOG_INF("method rows: %zu tensors taken from %s as they are, installed on entry to their layer\n", rows, load_rows.c_str());
     }
+    // the pending rows of the layers [first, last] of a graph whose layer turn has come (layer `upto` itself with its vanilla
+    // snapshot when the reference needs it); true when rows had to be padded
+    auto install_pending = [&](int first, int last, int upto, bool keep_reference) {
+        bool padded = false;
+        for (auto it = g_res.pending.begin(); it != g_res.pending.end();) {
+            int layer = -1;
+            if (sscanf(it->first.c_str(), "blk.%d.", &layer) != 1 || layer < first || layer > last || layer > upto) { ++it; continue; }
+            const auto name = it->first;
+            const auto rows = it->second;
+            it = g_res.pending.erase(it);
+            padded = load_method_rows(name, rows.type, keep_reference && layer == upto, rows.dir) || padded;
+        }
+        return padded;
     };
     LOG_INF("CPU pipeline: %zu copy workers, 2 pinned capture slots, up to 2 prefetched inputs\n", optiq_copies().threads());
     auto save_recipe = [&](int last) {
@@ -863,6 +1415,14 @@ static int main_impl(int argc, char ** argv) {
         }
         setenv("QS_START", std::to_string(start).c_str(), 1);
         setenv("QS_STOP", std::to_string(stop).c_str(), 1);
+        // the layers the graph builds go to the device (the others leave it), and those of them the sweep has passed get their
+        // rows, before the graph is built on their widths
+        if (g_res.enabled) {
+            std::set<int> layers;
+            for (int l = start; l <= stop; ++l) layers.insert(l);
+            g_res.place(layers);
+        }
+        install_pending(start, stop, C.layer - 1, false);
         llama_context_params cp = common_context_params_to_llama(params);
         ctx = llama_init_from_model(model, cp);
         if (!ctx) {
@@ -880,7 +1440,11 @@ static int main_impl(int argc, char ** argv) {
         if (ctx_other && !ctx_swapped) { std::swap(ctx, ctx_other); ctx_swapped = true; }
     };
     auto to_quant = [&]() {
-        for (const auto & kv : layer_q) set_quant(tmap.at(kv.first), kv.second.type, kv.second.bytes);
+        for (const auto & kv : layer_q) {
+            ggml_tensor * t = tmap.at(kv.first);
+            if (!g_res.dual(t)) install_bytes += kv.second.bytes.size();
+            set_quant(t, kv.second.type, kv.second.bytes, true);
+        }
         if (ctx_other && ctx_swapped) { std::swap(ctx, ctx_other); ctx_swapped = false; }
     };
     // runs the whole sample set through the built layers, `par` sequences per decode; the stream entering them comes
@@ -889,9 +1453,11 @@ static int main_impl(int argc, char ** argv) {
     // consume_in: `in` is read for the last time (the pass that makes the stream of the next layer): a sequence is freed as soon as its
     // batch has been decoded, so the stream that leaves and the one that enters are not both resident (34 GB each at 1 M tokens)
     // delta: the stream that enters is `in` minus delta (the stream of the vanilla model: `in` is the carried one, delta its distance from it).
+    // extra_delta: the same for the further inputs of the layer (`optiq_blk<j>`, the inputs of the block starts): each is injected minus its own distance
     // [first_batch, end_batch): the batches of `par` sequences to run, the rest of `outs` is left as it is (the carry of a group of batches)
     auto run_all = [&](const streams * in, streams * outs, const std::map<std::string, const streams *> * extra = nullptr, bool consume_in = false,
-                       const optiq_deltas * delta = nullptr, size_t first_batch = 0, size_t end_batch = SIZE_MAX) {
+                       const optiq_deltas * delta = nullptr, size_t first_batch = 0, size_t end_batch = SIZE_MAX,
+                       const std::map<std::string, const optiq_deltas *> * extra_delta = nullptr) {
         const size_t c_begin = std::min(chunks.size(), first_batch * (size_t) par), c_end = std::min(chunks.size(), end_batch == SIZE_MAX ? chunks.size() : end_batch * (size_t) par);
         if (outs && outs->size() != chunks.size()) {
             outs->assign(chunks.size(), {});
@@ -901,8 +1467,15 @@ static int main_impl(int argc, char ** argv) {
         optiq_progress progress(phase, int64_t((c_end - c_begin + par - 1) / par), true, "batches");
         optiq_capture_queue writer;
         C.writer = &writer; C.out = outs;
+        if (side) {
+            if (outs || C.export_out) throw std::logic_error("a side capture rides only on a stage capture");
+            side->writer = &writer;
+        }
         struct capture_reset {
-            ~capture_reset() { C.writer = nullptr; C.out = nullptr; C.inject = nullptr; C.extra.clear(); C.want_out = false; }
+            ~capture_reset() {
+                C.writer = nullptr; C.out = nullptr; C.inject = nullptr; C.extra.clear(); C.want_out = false;
+                if (side) side->writer = nullptr;
+            }
         } capture_guard;
         struct prepared_input {
             optiq_owned_array<float> inject;
@@ -929,16 +1502,12 @@ static int main_impl(int argc, char ** argv) {
             if (in) gather(*in, result.inject);
             if (extra) for (const auto & kv : *extra) gather(*kv.second, result.extra[kv.first]);
             optiq_copies().copy(regions);
-            if (in && delta) {                                  // the stream of the vanilla model: the carried one minus its distance
-                float * o = result.inject.data();
-                for (size_t k = 0; k < count; ++k) {
-                    const size_t sz = (*in)[first + k].size();
-                    if (first + k < delta->ready_sequences) {
-                        if (delta->sequence_size != sz) throw std::runtime_error("the distance of the vanilla stream does not match the stream");
-                        const uint16_t * dd = delta->sequence(first + k);
-                        par_range(sz, [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) o[i] -= bf16_to_float(dd[i]); });
-                    }
-                    o += sz;
+            if (in && delta) subtract_delta(result.inject, first, count, *in, *delta);
+            if (extra && extra_delta) {
+                // the same for every further input that has a distance (a block start the layer mixes in: the vanilla model had its own stream there)
+                for (const auto & kv : *extra_delta) {
+                    const auto e = extra->find(kv.first);
+                    if (e != extra->end() && result.extra.count(kv.first)) subtract_delta(result.extra[kv.first], first, count, *e->second, *kv.second);
                 }
             }
             return result;
@@ -965,17 +1534,28 @@ static int main_impl(int argc, char ** argv) {
             auto input = prepared.next();
             C.inject = in ? &input.inject : nullptr;
             C.extra = std::move(input.extra);
-            C.out_first = c0; C.out_count = ns; C.out_tokens = seq_tokens; C.out_seen = false;
-            C.seen.clear();
-            C.by_ptr.clear();
-            C.occ.clear();
-            C.error.clear();
+            auto reset_batch = [&]() {
+                C.out_first = c0; C.out_count = ns; C.out_tokens = seq_tokens; C.out_seen = false;
+                C.seen.clear();
+                C.pending.clear(); C.route_rows.clear();
+                C.by_ptr.clear();
+                C.occ.clear();
+                C.error.clear();
+            };
+            reset_batch();
+            if (side) { side_swap s; reset_batch(); }
             llama_memory_clear(llama_get_memory(ctx), true);
             const auto tb1 = clk();
             const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (!C.error.empty()) throw std::runtime_error(C.error);
-            if (rc != 0 && !(rc == 2 && !C.want_out && stage_done())) {
+            if (side && !side->error.empty()) throw std::runtime_error("side capture: " + side->error);
+            if (rc != 0 && !(rc == 2 && !C.want_out && captures_done())) {
                 throw std::runtime_error("capture decode failed: " + std::to_string(rc));
+            }
+            check_batch();
+            if (side) { side_swap s; check_batch(); }
+            if (C.export_out) for (const auto & kv : C.export_streams) {
+                if (C.seen[kv.first] != 1) throw std::runtime_error("missing core export: " + kv.first);
             }
             const auto tb2 = clk();
             t_build += sec(tb0, tb1); t_proc += sec(tb1, tb2);
@@ -985,6 +1565,7 @@ static int main_impl(int argc, char ** argv) {
             if (consume_in && in) for (size_t k = 0; k < ns; ++k) const_cast<streams &>(*in)[c0 + k].clear();
             progress.advance();
         }
+        // Export callbacks own pointers into C.export_streams/deltas until this barrier.
         writer.drain();
         progress.finish();
         C.want_out = false;
@@ -1027,62 +1608,56 @@ static int main_impl(int argc, char ** argv) {
             }
         }
     }
-    const bool replay_prefix = loop_mode || A->replay_prefix;
-    if (A->replay_prefix) LOG_INF("OptiQ: replaying the quantized prefix for every capture to preserve cross-layer state\n");
+    // the prefix is replayed from the embeddings only for an architecture that needs its whole state (looped models do not:
+    // their prelude and the layers after the core are carried as any layer, and the core is run from the stream that enters it)
+    const bool replay_prefix = A->replay_prefix;
+    if (loop_mode && from > loop_start) {
+        // the core starts from the stream that enters its first layer, which the prelude made: a sweep that begins inside
+        // the core has no way to get it (the prelude is not run), so it begins at the core or below
+        LOG_ERR("a sweep of a looped model cannot begin after core entry (layer %d, core [%d, %d)): begin at or below layer %d\n", from, loop_start, loop_end, loop_start);
+        return 1;
+    }
+    struct ram_policy_guard {
+        bool previous = optiq_storage_detail::require_ram().load();
+        ~ram_policy_guard() { optiq_storage_detail::require_ram().store(previous); }
+    } ram_policy;
+    if (loop_mode && quantize) {
+        optiq_storage_detail::require_ram().store(true);
+        LOG_INF("looped OptiQ: activation storage is RAM-only; budget exhaustion stops the sweep\n");
+    }
+    if (loop_mode && use_ref) LOG_INF("OptiQ: local loop reference: original current layer, current weights elsewhere; carried entry distance retained\n");
+    if (replay_prefix) LOG_INF("OptiQ: replaying the quantized prefix for every capture to preserve cross-layer state\n");
     const int bs = (A->blocks && !replay_prefix) ? (int) hp.attn_res_block_size : 0;   // attention residuals over blocks: the inputs of the block starts
     std::set<int> retain;
     std::map<int, int> last_use;
-    for (int L = from; !replay_prefix && L <= to; ++L) {
-        if (first_for(L) < L) {
-            retain.insert(first_for(L));
-            last_use[first_for(L)] = L;
+    auto graph_start = [&](int L) {
+        return replay_prefix ? 0 : loop_mode && L >= loop_start && L < loop_end ? loop_start : first_for(L);
+    };
+    // A sweep that begins above layer 0 carries the layers below it first, one at a time like any layer (their saved rows, or
+    // their bf16 tensors), so no graph ever holds more than the layers a stage of the sweep builds; a prefix replay builds
+    // them in every graph instead
+    const int sweep_from = from > 0 && !replay_prefix ? 0 : from;
+    for (int L = sweep_from; !replay_prefix && L <= to; ++L) {
+        const int start = graph_start(L);
+        // The core entry is carried separately in stream_in, not in kept.
+        if (start < L && !(loop_mode && L >= loop_start && L < loop_end)) {
+            retain.insert(start);
+            last_use[start] = L;
         }
-        for (int j = 1; bs > 0 && j * bs < L; ++j) {
+        for (int j = 1; bs > 0 && j * bs < start; ++j) {
             retain.insert(j * bs);
             last_use[j * bs] = L;
         }
     }
     std::map<int, streams> kept;       // the streams entering the layers of `retain`
+    std::map<int, optiq_deltas> kept_delta;   // and the distance of each from the vanilla stream (the vanilla reference: the layers below ran on bf16)
+    // a looped model: the state the core starts from (the stream that enters it, the output of the prelude, and its distance),
+    // taken once when the sweep reaches the core and kept until it leaves it: every core stage is run from it, and the
+    // output of a core layer is not the input of the next one in every pass, so the ordinary carry does not run inside
+
     streams stream_in, stream_out;
     optiq_deltas delta_in;             // the distance of stream_in from the vanilla reference
     bool have_stream = false;
-    streams stream_v0;                 // the stream of the vanilla model that enters layer `from`, until the carried one has been made
-    if (use_ref && from > 0) {
-        // the layers below `from` run once on the bf16 weights, before the saved rows are swapped in: the one run of a vanilla prefix there is
-        C.layer = from - 1;
-        new_ctx(0, from - 1);
-        run_all(nullptr, &stream_v0);
-    }
-    swap_in_saved_rows();
-    for (int s : retain) {
-        if (s < from && s > 0) {                                // before the first layer of the run: from the bf16 model
-            C.layer = s - 1;
-            new_ctx(0, s - 1);
-            run_all(nullptr, &kept[s]);
-        }
-    }
-    if (from > 0 && !replay_prefix) {
-        C.layer = from - 1;
-        new_ctx(0, from - 1);
-        run_all(nullptr, &stream_out);
-        stream_in = std::move(stream_out);
-        have_stream = true;
-    }
-    if (use_ref) {
-        if (!stream_v0.empty()) {
-            for (size_t i = 0; i < chunks.size(); ++i) {
-                const size_t sz = stream_in[i].size();
-                if (stream_v0[i].size() != sz) throw std::runtime_error("the vanilla prefix and the carried one do not agree in size");
-                delta_in.prepare(chunks.size(), sz);
-                uint16_t * d = delta_in.sequence(i);
-                const float * q = stream_in[i].data(), * v = stream_v0[i].data();
-                par_range(sz, [&](size_t b, size_t e) { for (size_t j = b; j < e; ++j) d[j] = float_to_bf16(q[j] - v[j]); });
-                delta_in.ready_sequences = std::max(delta_in.ready_sequences, i + 1);
-                stream_v0[i].clear();
-            }
-            stream_v0.clear();
-        }
-    }
 
     if (quantize) {
         optiq_prefetch_layer(from, (int) qtype);          // the weights of the layer and their plain quantization, in the background
@@ -1092,6 +1667,7 @@ static int main_impl(int argc, char ** argv) {
     std::vector<int> stage_count(A->stages.size(), 0);
     double carry_sum = 0;
     int carry_count = 0, stages_done = 0, stages_total = 0;
+    int core_exit_captures = 0;     // the exit of a looped core, captured for the carry of the layers after it
     // A PLE layer (the layer of a model that reads a table of tens of GB through the page cache) takes several times as long as the
     // others, and there are few of them. It is left out of the averages of the stages (one such layer would raise the ETA of all
     // the others), and is charged by its own slowdown: the one measured on the PLE layers that are done, 4x before any is.
@@ -1131,69 +1707,151 @@ static int main_impl(int argc, char ** argv) {
         }
         return total;
     };
-    for (int L = from; L <= to; ++L) {
+    auto stage_weights = [&](int l, size_t k) {
+        std::vector<std::string> names;
+        const auto prefix = "blk." + std::to_string(l) + ".";
+        for (const auto & w : A->stages[k].weights)
+            if (tmap.count(prefix + w + ".weight")) names.push_back(w);
+        return names;
+    };
+    auto writer_kind = [&](int l, size_t k, const std::vector<std::string> & names) {
+        if (!loop_mode || !quantize || l < loop_start || l >= loop_end || names.size() != 1) return 0;
+        const auto & sd = A->stages[k];
+        const auto & w = names.front();
+        const auto name = "blk." + std::to_string(l) + "." + w + ".weight";
+        const auto * t = tmap.at(name);
+        if (!optiq_wanted(name) || !stage_exists(l,k) || !A->hc_weight_node.empty()) return 0;
+        if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1) return 0;
+        if (sd.group) {
+            if (w != sd.weights.front() || chunks.size() > size_t(INT32_MAX) / seq_tokens) return 0;
+            return 2;
+        }
+        if (t->ne[2] != 1) return 0;
+        if (std::find(A->attention_writers.begin(), A->attention_writers.end(), w) != A->attention_writers.end() ||
+            std::find(A->feedforward_writers.begin(), A->feedforward_writers.end(), w) != A->feedforward_writers.end()) return 1;
+        return 0;
+    };
+    auto configure_fold = [&](int l, size_t k, int kind, optiq_dumps & dumps) {
+        C.layer = l; C.stage = int(k)+1; C.visits = loop_count;
+        C.prefix = "blk." + std::to_string(l) + ".";
+        C.want.clear(); C.only.clear(); C.direct.clear();
+        C.mid = C.entry = C.entry_required = C.hcw = false;
+        C.fold_dense = kind == 1; C.fold_group = C.want_moe = kind == 2;
+        C.route_name = C.prefix + stage_weights(l,k).front() + ".weight";
+        C.want.insert(C.route_name); C.only.insert(C.route_name);
+        if (C.fold_group) { C.want.insert("moe_weights"); dumps.folded_tokens = chunks.size()*seq_tokens; }
+        for (const auto & direct : A->direct_inputs)
+            if (C.only.count(C.prefix + direct.weight + ".weight")) C.direct.push_back(direct);
+        C.D = &dumps;
+    };
+    // the side capture `s` of the vanilla inputs of the folded writer at stage k of layer l, into `dumps`: its summed inputs
+    // and the base it writes onto at the last visit (the stream after the attention block for the feed-forward group, the
+    // attention base for the attention writer; none on a block start)
+    auto configure_side = [&](capture & s, int l, size_t k, int kind, optiq_dumps & dumps) {
+        s = capture{};
+        s.n_phys = C.n_phys; s.loop_start = C.loop_start; s.loop_end = C.loop_end; s.n_batches = C.n_batches;
+        side = &s;
+        side_swap swap;
+        configure_fold(l, k, kind, dumps);
+        C.half = true;
+        const auto names = stage_weights(l, k);
+        auto writes = [&](const std::vector<std::string> & writers) {
+            return std::any_of(names.begin(), names.end(), [&](const std::string & w) { return std::find(writers.begin(), writers.end(), w) != writers.end(); });
+        };
+        C.mid = !A->mid_nodes.empty() && (A->stages[k].group || writes(A->feedforward_writers));
+        C.entry = !A->entry_node.empty() && writes(A->attention_writers);
+        C.entry_required = C.entry && !(bs > 0 && l % bs == 0);
+        if (C.mid && !A->entry_node.empty()) C.want.insert("stream_mid");
+        if (C.entry_required) C.want.insert("stream_entry");
+    };
+    for (int L = sweep_from; L <= to; ++L) {
         const auto t_layer = std::chrono::steady_clock::now();
         const bool ple_layer = is_ple_layer(L);
+        const bool carried_only = L < from;                   // a layer below the sweep: its rows are saved, it is only carried
         cur_elapsed = 0; cur_normal = 0; cur_normal_known = true;
-        if (quantize && L + 1 <= to) {
+        if (quantize && L + 1 <= to && L + 1 >= from) {
             optiq_prefetch_layer(L + 1, (int) qtype);     // the next layer's while this one runs (the CPU is idle during captures)
         }
         C.layer = L;
         C.prefix = "blk." + std::to_string(L) + ".";
-        if (retain.count(L)) {
+        if (retain.count(L) && (!loop_mode || L < loop_start || L >= loop_end)) {   // inside the core the kept streams come from its exit, not from the prelude
             kept[L] = stream_in;                                // empty at layer 0: the graph starts from the embeddings
+            if (use_ref && !delta_in.values.empty()) kept_delta[L] = delta_in.clone();   // the block start keeps its distance too
         }
         C.visits = loop_mode && L >= loop_start && L < loop_end ? loop_count : 1;
-        const int start = replay_prefix ? 0 : first_for(L);
+        // a looped model: the core layers are run from the stream that enters the core (the output of the prelude, carried
+        // as any layer) through every pass, in one decode; the prelude and the layers after the core are ordinary layers
+        const bool in_core = loop_mode && L >= loop_start && L < loop_end;
+        if (in_core && L == loop_start) snapshot_bytes = restore_bytes = install_bytes = 0;
+        const int start = graph_start(L);
         const streams * enter = nullptr;   // the stream the graph of this layer starts from
         if (replay_prefix) {
             enter = nullptr;
+        } else if (in_core) {
+            enter = have_stream ? &stream_in : nullptr;
         } else if (start == L) {
             enter = have_stream ? &stream_in : nullptr;
         } else if (start > 0) {
             enter = &kept[start];
         }
-        std::map<std::string, const streams *> blocks_in;      // the streams entering the block starts below this layer
-        for (int j = 1; bs > 0 && j * bs < L; ++j) {
+        std::map<std::string, const streams *> blocks_in;      // the streams entering the block starts the graph of this layer injects:
+        for (int j = 1; bs > 0 && j * bs < start; ++j) {        // those below the first layer it builds (inside the core: none, the core builds its own)
             blocks_in["optiq_blk" + std::to_string(j)] = &kept[j * bs];
         }
-        const int stop = loop_mode ? -1 : L;                    // a looped graph is not cut: it ends when the stage has what it needs
+        std::map<std::string, const optiq_deltas *> blocks_delta;   // the distance of every block start that has one
+        for (int j = 1; bs > 0 && j * bs < start; ++j) {
+            const auto d = kept_delta.find(j * bs);
+            if (d != kept_delta.end()) blocks_delta["optiq_blk" + std::to_string(j)] = &d->second;
+        }
+        const int stop = in_core ? loop_end - 1 : L;
+        // Local loop reference: only the current physical layer is restored.
+        // All other core layers keep their current weights in both replays.
         if (ctx_other) { llama_free(ctx_other); ctx_other = nullptr; }
         ctx_swapped = false;
         layer_ref.clear();
         layer_q.clear();
         new_ctx(start, stop);                                // bf16 widths, before installing this layer's saved rows
-        bool saved_padded = false;
-        if (use_ref) {
-            for (auto it = rows_types.lower_bound(C.prefix); it != rows_types.end() && it->first.compare(0, C.prefix.size(), C.prefix) == 0; ++it) {
-                if (tmap.count(it->first)) saved_padded = load_method_rows(it->first, (ggml_type) it->second, true) || saved_padded;
+        // Save only the original core boundary, before installing any core rows.
+        // The method rows of the core are pending until the entry to their layer.
+        // The prelude and retained inputs are reconstructed from their carried distances.
+        if (in_core && L == loop_start && use_ref && to >= loop_end-1) {
+            C.stage = 0;
+            C.want.clear(); C.only.clear(); C.direct.clear(); C.want_moe = false;
+            C.mid = false; C.entry = false; C.entry_required = false; C.hcw = false;
+            C.export_out = true; C.export_reference = false; C.export_size = chunks.size();
+            C.export_streams.clear(); C.export_deltas.clear();
+            C.export_streams["optiq_export_out"].resize(chunks.size());
+            for (int j = 1; bs > 0 && j * bs < loop_end; ++j) {
+                if (j * bs > loop_start && retain.count(j * bs)) C.export_streams["optiq_export_blk" + std::to_string(j)].resize(chunks.size());
             }
+            run_all(enter, nullptr, &blocks_in, false, &delta_in, 0, SIZE_MAX, &blocks_delta);
+            C.export_out = false;
+            LOG_INF("core: original exit and retained blocks captured before quantization\n");
         }
+        // the saved rows of this layer (a layer below the sweep, a tensor of method rows): its weights from now on, the vanilla
+        // tensor kept for the reference
+        const bool saved_padded = install_pending(L, L, L, use_ref);
         if (saved_padded) {
-            ctx_other = ctx; ctx = nullptr;                  // keep the bf16 context for to_vanilla()
+            // The reference context has the original widths of L and the
+            // current widths of every other layer, including earlier core layers.
+            ctx_other = ctx; ctx = nullptr;
             new_ctx(start, stop);
         }
         streams check_v;                    // OPTIQ_CHECK: the vanilla output of the first batch before anything of the layer is swapped
-        if (use_ref && getenv("OPTIQ_CHECK")) {
+        if (use_ref && !in_core && getenv("OPTIQ_CHECK")) {
             to_vanilla();
-            run_all(enter, &check_v, nullptr, false, &delta_in, 0, 1);
+            run_all(enter, &check_v, &blocks_in, false, &delta_in, 0, 1, &blocks_delta);
             to_quant();
         }
-        for (size_t si = 0; si < A->stages.size(); ++si) {
+        // the vanilla capture of the folded writer at stage writer_v_stage, taken in the vanilla decode of the stage before it
+        optiq_dumps writer_v;
+        size_t writer_v_stage = SIZE_MAX;
+        for (size_t si = 0; !carried_only && si < A->stages.size(); ++si) {
             const optiq_stage & sd = A->stages[si];
             const int stage = (int) si + 1;
-            std::vector<std::string> present;                      // the weights of the stage this layer has
-            for (const auto & w : sd.weights) {
-                if (tmap.count(C.prefix + w + ".weight")) {
-                    present.push_back(w);
-                }
-            }
-            if (!stage_exists(L, si)) {
-                continue;
-            }
-            if (present.empty()) {
-                continue;
-            }
+            const auto present = stage_weights(L, si);
+            if (!stage_exists(L, si) || present.empty()) continue;
+            const int kind = writer_kind(L, si, present);
             C.stage = stage;
             optiq_progress stage_progress("L" + std::to_string(L) + "/S" + std::to_string(stage) + "/" + std::to_string(A->stages.size()) + " " + present.front(), 0, true, "steps",
                                           stage_count[si] ? stage_sum[si] / stage_count[si] : 0);
@@ -1224,12 +1882,27 @@ static int main_impl(int argc, char ** argv) {
             auto has = [&](const char * w) { return std::find(present.begin(), present.end(), w) != present.end(); };
             const bool closes_attn = std::any_of(A->attention_writers.begin(), A->attention_writers.end(), [&](const auto & w) { return has(w.c_str()); });
             const bool closes_ffn = sd.group || std::any_of(A->feedforward_writers.begin(), A->feedforward_writers.end(), [&](const auto & w) { return has(w.c_str()); });
+            C.fold_dense = kind == 1;
+            C.fold_group = kind == 2;
+            C.route_name = C.prefix + present.front() + ".weight";
+            const bool local_fold = kind != 0;
+            if (local_fold) configure_fold(L, si, kind, D);
             C.mid = use_ref && !A->mid_nodes.empty() && closes_ffn;
+            // the attention writer takes back the distance of the base it writes onto, which the graph shows as its own node;
+            // on a block start there is no such base (the earlier stream joins the mixed blocks and is not written onto)
+            const bool block_start = bs > 0 && L % bs == 0;
+            C.entry_required = false;
+            C.entry = use_ref && !A->entry_node.empty() && closes_attn;
+            if (C.entry) C.entry_required = !block_start;
+            // the stage waits for the residual observers it needs: without them the graph would stop at the last weight
+            if (C.mid && !A->entry_node.empty()) C.want.insert("stream_mid");
+            if (C.entry && C.entry_required) C.want.insert("stream_entry");
             // with hyper-connections the block is written into every stream with its own weight, taken from the quantized model: the weights of the
             // block that this stage closes come after its matmul in the graph, so the stage waits for them
             C.hcw = use_ref && !A->hc_weight_node.empty() && !A->mid_nodes.empty() && (closes_attn || closes_ffn);
             if (C.hcw) {
                 C.mid = false; // the paired post-combination base supersedes the layer-entry/midpoint drift
+                C.want.erase("stream_mid");
                 C.want.insert(closes_attn ? "hc_post_w.0" : "hc_post_w.1");
                 C.want.insert(closes_attn ? "hc_residual.0" : "hc_residual.1");
             }
@@ -1237,7 +1910,8 @@ static int main_impl(int argc, char ** argv) {
             // stream minus its distance from the vanilla one. At layer 0 before any swap the two are one run, and the reference is the capture
             optiq_dumps Dv;
             const auto t0 = std::chrono::steady_clock::now();
-            run_all(enter, nullptr, &blocks_in);               // retain Aq in FP32 before capturing Av
+            run_all(enter, nullptr, &blocks_in);
+            if (C.fold_group) D.folded_tokens=chunks.size()*seq_tokens;
             for (const auto & consumer : A->normalized_outputs) {
                 const std::string name = C.prefix + consumer.projection + ".weight";
                 const auto dump = D.mem.find(name);
@@ -1254,17 +1928,58 @@ static int main_impl(int argc, char ** argv) {
                 if (geometry.head) D.pull[name] = std::move(geometry);
             }
             if (use_ref && !(enter == nullptr && layer_q.empty())) {
-                to_vanilla();
-                C.D = &Dv; C.half = true;
-                C.paired = sd.group ? nullptr : &D;           // groups use the vanilla routing/output, not an elementwise input delta
-                C.paired_stream = &D;
-                if (C.hcw) C.want.insert(closes_attn ? "hc_block_out.0" : "hc_block_out.1");
-                run_all(enter, nullptr, &blocks_in, false, &delta_in);
-                C.paired = nullptr;
-                C.paired_stream = nullptr;
-                C.half = false; C.D = &D;
-                to_quant();
-                if (closes_attn && !delta_in.values.empty()) {
+                if (local_fold && writer_v_stage == si) {
+                    // taken in the vanilla decode of the stage before: the layer was on its bf16 weights there as it would be here
+                    Dv = std::move(writer_v);
+                    writer_v = optiq_dumps{};
+                    writer_v_stage = SIZE_MAX;
+                } else {
+                    // the next stage of the layer is a folded writer: its vanilla inputs come from this decode
+                    capture next_side;
+                    struct side_reset { ~side_reset() { side = nullptr; } } side_guard;
+                    const size_t next = si + 1;
+                    int next_kind = 0;
+                    if (!local_fold && next < A->stages.size() && stage_exists(L, next)) {
+                        const auto names = stage_weights(L, next);
+                        if (!names.empty()) next_kind = writer_kind(L, next, names);
+                    }
+                    if (next_kind) {
+                        writer_v = optiq_dumps{};
+                        configure_side(next_side, L, next, next_kind, writer_v);
+                    }
+                    to_vanilla();
+                    C.D = &Dv; C.half = true;
+                    C.paired = sd.group ? nullptr : &D;           // groups use the vanilla routing/output, not an elementwise input delta
+                    C.paired_stream = &D;
+                    if (C.hcw) C.want.insert(closes_attn ? "hc_block_out.0" : "hc_block_out.1");
+                    run_all(enter, nullptr, &blocks_in, false, &delta_in, 0, SIZE_MAX, &blocks_delta);
+                    if (next_kind) writer_v_stage = next;
+                    C.paired = nullptr;
+                    C.paired_stream = nullptr;
+                    C.half = false; C.D = &D;
+                    to_quant();
+                }
+                if (C.fold_group) Dv.folded_tokens=chunks.size()*seq_tokens;
+                if (C.fold_dense || C.fold_group) {
+                    // the folded vanilla dumps become their distance from the folded Q ones: the summed inputs (the dense
+                    // writer; the experts of a group keep their own vanilla routing) and the base of the last visit
+                    std::set<optiq_dump *> converted;
+                    for (auto & kv : Dv.mem) {
+                        auto & v = *kv.second;
+                        if (C.fold_group && kv.first != "stream_mid" && kv.first != "stream_entry") continue;
+                        if (!converted.insert(&v).second) continue;
+                        auto q = D.mem.find(kv.first);
+                        if (q == D.mem.end() || v.C <= 0 || q->second->C < v.C ||
+                            v.X.size() % v.C || q->second->X.size() % q->second->C ||
+                            v.X.size() / v.C != q->second->X.size() / q->second->C)
+                            throw std::runtime_error("invalid folded Q reference: " + kv.first);
+                        optiq_buffer<float> sums = std::move(v.X);
+                        v.delta_only = true;
+                        optiq_reference::append(v, q->second.get(), sums.data(), 0, sums.size(), sums.size(),
+                            [](size_t count, auto && fn) { par_range(count, fn); });
+                    }
+                }
+                if (closes_attn && !delta_in.values.empty() && !in_core) {   // inside a looped core the attention takes back the distance of its own base (stream_entry) at the last visit
                     // Share the carried distance with the stage; sequence order already matches the dumps.
                     auto dd = std::make_shared<optiq_dump>();
                     dd->half = true;
@@ -1274,6 +1989,7 @@ static int main_impl(int argc, char ** argv) {
                     Dv.mem["stream_drift"] = dd;
                 }
             }
+            C.fold_dense = false; C.fold_group = false;
             // the inputs of the weights go to the search in bf16 (OPTIQ_A16=0: fp32): their distance from the vanilla inputs was
             // taken in fp32 above, and what the rounding moves is the error of a tensor by 2^-9 of itself, far below the noise of the
             // sample (the kernels of the model read the inputs no finer). Half the memory, half the bus, half the resident inputs
@@ -1290,6 +2006,30 @@ static int main_impl(int argc, char ** argv) {
                         D.writer_gain[C.prefix + w + ".weight"] = hp.f_residual_scale;
                 }
             }
+            // a writer behind a causal convolution with a residual tap: the taps of every channel of the layer (a preserved native tensor)
+            for (const auto & wc : A->writer_conv) {
+                if (!has(wc.first.c_str())) continue;
+                const auto t = tmap.find(C.prefix + wc.second + ".weight");
+                if (t == tmap.end() || t->second->ne[0] <= 0 || t->second->ne[1] <= 0 ||
+                    t->second->ne[2] != 1 || t->second->ne[3] != 1 || !ggml_is_contiguous(t->second))
+                    throw std::runtime_error("invalid convolution geometry: " + C.prefix + wc.second);
+                const auto * traits = ggml_get_type_traits(t->second->type);
+                if (t->second->type != GGML_TYPE_F32 && (!traits->to_float || ggml_blck_size(t->second->type) != 1))
+                    throw std::runtime_error("unsupported convolution tap type: " + C.prefix + wc.second);
+                const int64_t K = t->second->ne[0], Cn = t->second->ne[1];
+                optiq_buffer<float> src((size_t) (K * Cn));
+                if (t->second->type == GGML_TYPE_F32) ggml_backend_tensor_get(t->second, src.data(), 0, src.size() * sizeof(float));
+                else {
+                    const auto bytes = raw(t->second);
+                    traits->to_float(bytes.data(), src.data(), K * Cn);
+                }
+                for (float tap : src) if (!std::isfinite(tap)) throw std::runtime_error("nonfinite convolution tap");
+                optiq_dumps::conv_geometry conv;
+                conv.K = K; conv.channels = Cn;
+                conv.taps.resize((size_t) (K * Cn));
+                for (int64_t c = 0; c < Cn; ++c) for (int64_t k = 0; k < K; ++k) conv.taps[(size_t) c * K + k] = src[c * K + k];
+                D.writer_conv[C.prefix + wc.first + ".weight"] = std::move(conv);
+            }
             const auto t1 = std::chrono::steady_clock::now();
             stage_progress.set(1); // capture complete; quantization follows
             C.only.clear();
@@ -1297,6 +2037,7 @@ static int main_impl(int argc, char ** argv) {
             C.want_moe = false;
             C.direct.clear();
             C.mid = false;
+            C.entry = false;
             C.hcw = false;
             if (!quantize) {
                 const std::string sdir = dir + "/L" + std::to_string(L) + ".s" + std::to_string(stage);
@@ -1314,8 +2055,9 @@ static int main_impl(int argc, char ** argv) {
                 stage_progress.finish();
                 continue;
             }
-            std::map<std::string, std::vector<uint8_t>> q;
-            if (optiq_run_stage(L, stage, device, D, &q, out, (int) qtype, use_ref && !Dv.mem.empty() ? &Dv : nullptr) != 0) {
+            std::map<std::string, optiq_buffer<uint8_t>> q;
+            D.consume_group_inputs = Dv.consume_group_inputs = true;
+            if (optiq_run_stage_buffered(L, stage, device, D, &q, out, (int) qtype, use_ref && !Dv.mem.empty() ? &Dv : nullptr) != 0) {
                 LOG_ERR("layer %d stage %d failed\n", L, stage);
                 return 1;
             }
@@ -1330,6 +2072,7 @@ static int main_impl(int argc, char ** argv) {
                     const ggml_type tq = (ggml_type) optiq_type_of(name);
                     if (use_ref) {
                         if (!layer_ref.count(name)) layer_ref[name] = snapshot(tmap[name]);       // as the model file has it, before it is swapped
+
                         layer_q[name] = { tq, it->second };
                     }
                     padded = set_quant(tmap[name], tq, it->second) || padded;
@@ -1358,8 +2101,50 @@ static int main_impl(int argc, char ** argv) {
                     optiq_duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count()).c_str(),
                     known ? optiq_duration(remaining).c_str() : "learning (waiting for first complete layer)");
         }
-        if (!replay_prefix) {                                 // replay modes reconstruct all auxiliary state from the prefix
-            C.stage = 0;
+        if (in_core && L == loop_end - 1) {
+            if (to >= loop_end) {
+                const auto t_exit = std::chrono::steady_clock::now();
+                C.stage = 0;
+                C.want.clear(); C.only.clear(); C.direct.clear(); C.want_moe = false;
+                C.mid = false; C.entry = false; C.hcw = false;
+                C.export_out = true; C.export_reference = use_ref; C.export_size = chunks.size();
+                C.export_deltas.clear();
+                if (use_ref) {
+                    if (C.export_streams.empty()) throw std::runtime_error("missing original core boundary");
+                    for (const auto & kv : C.export_streams) C.export_deltas.emplace(kv.first, optiq_deltas{});
+                } else {
+                    C.export_streams.clear();
+                    C.export_streams["optiq_export_out"].resize(chunks.size());
+                    for (int j = 1; bs > 0 && j * bs < loop_end; ++j) {
+                        if (j * bs > loop_start && retain.count(j * bs)) C.export_streams["optiq_export_blk" + std::to_string(j)].resize(chunks.size());
+                    }
+                }
+                // One Q replay. The callback replaces each saved V sequence in place
+                // and emits its BF16 Q-V distance. No final weight restoration.
+                run_all(enter, nullptr, &blocks_in);
+                C.export_out = false; C.export_reference = false;
+                if (bs > 0 && loop_start > 0 && loop_start % bs == 0 && retain.count(loop_start)) {
+                    kept[loop_start] = stream_in;
+                    if (use_ref) kept_delta[loop_start] = delta_in.clone();
+                }
+                stream_in = std::move(C.export_streams.at("optiq_export_out"));
+                if (use_ref) delta_in = std::move(C.export_deltas.at("optiq_export_out"));
+                have_stream = true;
+                for (int j = 1; bs > 0 && j * bs < loop_end; ++j) {
+                    if (j * bs <= loop_start || !retain.count(j * bs)) continue;
+                    const std::string name = "optiq_export_blk" + std::to_string(j);
+                    kept[j * bs] = std::move(C.export_streams.at(name));
+                    if (use_ref) kept_delta[j * bs] = std::move(C.export_deltas.at(name));
+                }
+                C.export_streams.clear(); C.export_deltas.clear();
+                ++core_exit_captures;
+                LOG_INF("layer %d: core exit captured in %.1f s\n", L, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_exit).count());
+            }
+            C.export_streams.clear(); C.export_deltas.clear();
+            LOG_INF("core replay cumulative weight traffic: snapshot D2H %.3f GiB, restore H2D %.3f GiB, reinstall H2D %.3f GiB\n", snapshot_bytes / double(1ull << 30), restore_bytes / double(1ull << 30), install_bytes / double(1ull << 30));
+        }
+        if (!replay_prefix && !in_core) {                       // replay modes reconstruct all auxiliary state from the prefix; inside a
+            C.stage = 0;                                         // looped core the stream that enters the next stage is the prelude again
             const auto carry_start = std::chrono::steady_clock::now();
             if (use_ref) {
                 // The carry with the reference: over a group of batches the quantized layer, then the bf16 layer from the vanilla stream, and the new
@@ -1373,7 +2158,7 @@ static int main_impl(int argc, char ** argv) {
                     const size_t ge = std::min(nb, gb + group);
                     run_all(enter, &stream_out, &blocks_in, false, nullptr, gb, ge);
                     to_vanilla();
-                    run_all(enter, &v_out, nullptr, false, &delta_in, gb, ge);
+                    run_all(enter, &v_out, &blocks_in, false, &delta_in, gb, ge, &blocks_delta);
                     to_quant();
                     const size_t c_lo = gb * par, c_hi = std::min(chunks.size(), ge * par);
                     size_t bytes = 0;
@@ -1448,7 +2233,7 @@ static int main_impl(int argc, char ** argv) {
             have_stream = true;
         }
         for (auto it = kept.begin(); it != kept.end();) {
-            if (last_use.at(it->first) <= L) it = kept.erase(it);
+            if (last_use.at(it->first) <= L && !(in_core && L < loop_end-1 && last_use.at(it->first) >= loop_start)) { kept_delta.erase(it->first); it = kept.erase(it); }
             else ++it;
         }
         layer_ref.clear();
@@ -1463,6 +2248,7 @@ static int main_impl(int argc, char ** argv) {
         optiq_mem::shed();
         LOG_INF("layer %d: %s\n", L, optiq_mem::report().c_str());
         LOG_INF("layer %d done in %.1f s\n", L, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_layer).count());
+        if (carried_only) continue;
         if (ple_layer && cur_normal_known && cur_normal > 0) { ple_scale_sum += cur_elapsed / cur_normal; ++ple_seen; }
         bool layer_eta_known = false;
         const double layer_eta = estimate(L, (int) A->stages.size() - 1, false, layer_eta_known);

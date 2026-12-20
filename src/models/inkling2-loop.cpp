@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
@@ -77,22 +78,50 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
     const int start = m.core_start;
     const int end   = m.core_end;
+    const optiq_cut cut = optiq_cut::from_env();
+    cut_first = cut.first; cut_last = cut.last;
 
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
+    cut.enter_blocks(ctx0, cur, blocks, (int) hparams.attn_res_block_size);
+    cur = cut.enter(ctx0, cur);
 
     // DSpark target features are indexed by layer visit, not by cache slot
     int visit = 0;
 
-    for (int il = 0; il < start; ++il) {
+    // OptiQ cuts the graph in one of three ways, by the physical layer QS_START names (QS_STOP):
+    //  - a prelude layer or a suffix layer: that layer, as in the plain Inkling2 graph (for a suffix layer the prelude and
+    //    the core are not built: the stream the tool injects is the output of the core, the block starts are injected);
+    //  - a core layer: the layers below the core are not built, the stream that enters it (the prelude output) is injected,
+    //    every pass is built, and the graph ends after the last pass (the output of its last visit, not of the first
+    //    appearance of the last layer). The bank of a pass is a node of this graph: the tool injects nothing between passes.
+    // The execution visit indexes t_layer_inp, the cache slot the KV and conv state: they are not the same index.
+    const bool tool = cut.active();
+    const bool core = tool && cut.first >= start && cut.first < end;
+    const bool suffix = tool && cut.first >= end;
+    // the prelude layers a cut builds: from its first to its last (none when the cut starts at or above the core)
+    const int prelude_from = tool ? std::min(cut.first, start) : 0;
+    const int prelude_to = tool ? std::min(cut.last, start - 1) : start - 1;
+    if (core || suffix) {
+        // the visits of the layers not built exist in the result: their inputs are the injected stream. Below a suffix layer
+        // they are the prelude and every pass of the core, so the layers after the core keep their visit index
+        const int skipped = core ? start : n_layer - (m.n_phys - end);
+        for (int v = 0; v < skipped; ++v) res->t_layer_inp[visit++] = cur;
+    }
+    for (int il = prelude_from; il <= prelude_to; ++il) {
         res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
+    }
+    if (tool && cut.last < start && cut.leave(gf, res, cur)) {
+        return;                                               // a prelude layer alone: nothing of the core is built
     }
 
     // every pass starts from the prelude output
     auto * prelude = cur;
     const auto prelude_blocks = blocks;
-    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
+    // a suffix layer: the block starts below the cut (those of the core's last pass too) are the tool's further inputs,
+    // optiq_blk<j>, which enter_blocks made
+    for (uint32_t pass = 0; !suffix && pass < m.n_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
         ggml_tensor * bank_out = nullptr;
@@ -113,10 +142,30 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
         }
     }
+    if (core) {
+        // OptiQ: the state the core leaves, for the carry of the layers after it: the whole block vector of the last pass
+        // and the output of its last visit (l_out of the last layer is its first pass: not what the suffix reads)
+        for (size_t j = 1; j < blocks.size(); ++j) {
+            if (j * size_t(hparams.attn_res_block_size) <= size_t(start)) continue;
+            auto * obs = ggml_scale(ctx0, blocks[j], 1.0f);
+            ggml_set_name(obs, ("optiq_export_blk" + std::to_string(j)).c_str());
+            ggml_build_forward_expand(gf, obs);
+        }
+        auto * obs = ggml_scale(ctx0, cur, 1.0f);
+        ggml_set_name(obs, "optiq_export_out");
+        ggml_build_forward_expand(gf, obs);
+        if (cut.leave(gf, res, cur)) {
+            return;
+        }
+    }
 
     for (int il = end; il < m.n_phys; ++il) {
         res->t_layer_inp[visit++] = cur;
+        if (suffix && il < cut.first) continue;            // built no further: the slots exist, the tool injects their inputs
         cur = build_layer(il, il, cur, blocks);
+        if (suffix && cut.leave(gf, res, cur)) {
+            return;
+        }
     }
     GGML_ASSERT(visit == n_layer);
     build_output(cur, blocks);

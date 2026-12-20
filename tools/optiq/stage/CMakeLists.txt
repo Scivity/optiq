@@ -53,6 +53,11 @@ target_link_libraries(optiq-reference-test PRIVATE Threads::Threads)
 add_executable(optiq-drift-test EXCLUDE_FROM_ALL ../tests/drift-test.cpp)
 target_compile_features(optiq-drift-test PRIVATE cxx_std_17)
 
+add_executable(optiq-conv-fold-test EXCLUDE_FROM_ALL ../tests/conv-fold-test.cpp)
+target_compile_features(optiq-conv-fold-test PRIVATE cxx_std_17)
+target_include_directories(optiq-conv-fold-test PRIVATE ${CMAKE_SOURCE_DIR}/ggml/include)
+target_link_libraries(optiq-conv-fold-test PRIVATE ggml ggml-base ggml-cpu)
+
 add_executable(optiq-hc-graph-test EXCLUDE_FROM_ALL ../tests/hc-graph-test.cpp)
 target_include_directories(optiq-hc-graph-test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
 target_compile_features(optiq-hc-graph-test PRIVATE cxx_std_17)
@@ -70,7 +75,7 @@ if (GGML_CUDA)
     target_link_libraries(optiq-matrix-bank-test PRIVATE optiq-engine llama-common ggml ggml-base Threads::Threads)
 endif()
 
-set(OPTIQ_TEST_TARGETS optiq-reference-test optiq-drift-test optiq-capture-layout-test
+set(OPTIQ_TEST_TARGETS optiq-reference-test optiq-drift-test optiq-conv-fold-test optiq-capture-layout-test
     optiq-storage-test optiq-copy-test optiq-fmt-test optiq-hc-graph-test)
 if (GGML_CUDA)
     list(APPEND OPTIQ_TEST_TARGETS optiq-engine-test optiq-capture-test optiq-matrix-bank-test)
@@ -78,7 +83,7 @@ endif()
 add_custom_target(optiq-tests DEPENDS ${OPTIQ_TEST_TARGETS})
 
 if (LLAMA_OPTIQ_TESTS)
-    foreach(name reference drift capture-layout storage copy fmt hc-graph)
+    foreach(name reference drift conv-fold capture-layout storage copy fmt hc-graph)
         add_test(NAME optiq-${name} COMMAND optiq-${name}-test)
     endforeach()
     add_test(NAME optiq-storage-ram-only COMMAND optiq-storage-test ram-only)   # a looped sweep never spills to a scratch file

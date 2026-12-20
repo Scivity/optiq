@@ -399,6 +399,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (ip % hparams.attn_res_block_size == 0) {
         blocks.push_back(inpSA);
     } else {
+        // OptiQ: the additive base the attention output is written onto (the stream before the mix and the loop controls,
+        // which the attention inputs went through): what the attention writer is pulled to take back. On a block start
+        // the earlier stream joins the mixed blocks and is not written onto: no drift to take back there
+        if (cut_active()) {
+            auto * entry = ggml_scale(ctx0, inpSA, 1.0f);
+            cb(entry, "optiq_entry", il);
+            ggml_build_forward_expand(gf, entry);
+        }
         cur = ggml_add(ctx0, inpSA, cur);
         ggml_build_forward_expand(gf, cur); // right after the conv, so backends can fuse the add into it
     }
@@ -473,6 +481,7 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
 
     std::vector<ggml_tensor *> blocks;
     const optiq_cut cut = optiq_cut::from_env();
+    cut_first = cut.first; cut_last = cut.last;
     cut.enter_blocks(ctx0, cur, blocks, (int) hparams.attn_res_block_size);
     cur = cut.enter(ctx0, cur);
     for (int il = cut.first; il < cut.end(n_layer); ++il) {

@@ -2697,10 +2697,14 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
 
+        // the OptiQ layer range (QS_START / QS_STOP): the observers of the tool are placed only while a cut is active
+        bool cut_active() const { return cut_last >= 0; }
+
     protected:
         // the helpers alone, a derived graph builds its own body
         struct no_build {};
         graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
+        int cut_first = 0, cut_last = -1;
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
