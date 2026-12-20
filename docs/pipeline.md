@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # The pipeline
 
 `optiq-layer` loads the model once and quantizes layer by layer.
@@ -34,11 +40,17 @@
 
 The result of a run is a set of raw row files `<tensor>.q`; `llama-quantize --optiq-dir` assembles them into a GGUF (step 5 of [Step by step](../README.md#step-by-step)).
 
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
+
 **Inkling2 Loop core.** Stages capture inputs from every visit to the physical layer. For residual writers, the
 search sums inputs across visits, with routed contributions aligned by physical token and expert. Once the sweep
 reaches the last core layer in a reference-enabled search, it revisits eligible writers starting from the rows it
 already found. A trial is kept if the squared error at the final core exit against the vanilla trajectory stays
 finite and is at most the baseline error. The final pass's output and retained block-start streams feed the suffix.
+
+<!-- END mathematical exposition. -->
+
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
 
 **Reference geometry.** Eligible raw residual writers add the incoming residual distance S to the input-drift pull.
 HC writers fold the paired additive residual bases, both sets of scatter weights and the reference block output into
@@ -51,6 +63,8 @@ changing. Small norms and nonpositive correlations retain the ordinary target. G
 excluded by explicit layout masks. In Inkling2, the attention pull uses the base that receives the residual addition,
 where one exists. Its attention and FFN writers map the downstream distance back through the adjoint of the causal
 post-convolution, scaled by the diagonal of its Gram matrix. The fold respects sequence boundaries.
+
+<!-- END mathematical exposition. -->
 
 Each reference-enabled carry writes `L<layer>.drift.json`: relative, radial, perpendicular and unit-gamma full-stream
 RMSNorm distances, with separate first/non-first quantiles and the actual first-token share of the top 0.1% tail.

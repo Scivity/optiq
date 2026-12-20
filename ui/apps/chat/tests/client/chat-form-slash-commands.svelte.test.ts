@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 // Guards the slash-command dispatch contract: commands dispatch only on
 // explicit selection (Enter/click in the picker), never mid-typing.
 // Typing `/model is broken` is prose: `/model` takes no argument, so the

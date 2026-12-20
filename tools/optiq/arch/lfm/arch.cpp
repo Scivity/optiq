@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // lfm2, lfm2moe, lfm3 (Liquid LFM): a layer is a short convolution (in_proj, depthwise conv, out_proj) or attention (lfm3 also
 // gates the heads, attn_gate, from the same input as q, k, v), then a
 // dense or MoE feed-forward (the MoE has no shared expert). One table serves all three: a layer skips what it does not have

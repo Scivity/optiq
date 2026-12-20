@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 #pragma once
 
 // The grid I-quants (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) as the engine sees them. Included by optiq-fmt.h after the

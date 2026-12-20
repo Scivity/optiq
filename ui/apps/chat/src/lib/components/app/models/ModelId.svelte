@@ -1,4 +1,10 @@
 <!--
+OptiQ fork modifications by Ivan K, copyright 2026.
+Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+Upstream material retains its existing license. See the repository LICENSING.md.
+-->
+
+<!--
 	Llama UI's ModelId for a raw model id: parses it, adds the user's display settings (raw names, quantization,
 	tags) and leaves out the auxiliary sidecars.
 -->

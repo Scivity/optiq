@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 #pragma once
 
 // The K-quant family as the engine sees it: every block of 256 weights has sub-blocks of SB weights, a multiplier ls

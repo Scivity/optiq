@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Ivan K
+# SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+# See the repository LICENSING.md for mathematical and third-party material.
+
 set(TARGET optiq-quality)
 include(GNUInstallDirs)
 
@@ -8,7 +12,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_S
 
 add_executable(${TARGET} quality.cpp)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PRIVATE optiq-licenses llama-common llama ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 target_compile_definitions(${TARGET} PRIVATE
     OPTIQ_QUALITY_PLOT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/plot-quality.py"

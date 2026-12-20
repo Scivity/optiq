@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 #pragma once
 
 #include "ggml.h"
@@ -13,6 +17,7 @@
 #include <vector>
 #include "optiq-storage.h"
 
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // A writer whose output reaches the residual through a causal convolution with a residual tap,
 //   y_t = (x_t + sum_k h_k x_{t-k}) / sqrt(K + 1)   (zero state before the sequence),
 // so the error of the stream after the block is r = d + H e, and the writer is fitted to take back d in its own
@@ -25,6 +30,7 @@
 // element, all over sqrt(K + 1). The energy of column s is sum_k a_k^2 over the k < min(K, n_t - s): it shrinks at the
 // END of a sequence, not at its start (a zero initial state makes the first outputs read fewer inputs, but the error of
 // input s reaches every later output). One graph per writer, on whatever backend runs it.
+// END mathematical exposition.
 namespace optiq_conv {
 struct fold {
     ggml_backend_t backend;

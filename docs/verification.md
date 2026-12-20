@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # Verification
 
 - Layouts of all supported K, legacy and IQ types against ggml (`optiq-fmt-test`): byte-exact unpack and repack, rebuilt weights equal to ggml's dequantization.

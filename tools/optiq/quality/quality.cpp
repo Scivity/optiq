@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // optiq-quality: how far quantized models are from the reference, position by position. See docs/optiq-quality.md.
 //
 //   optiq-quality --ref-model model-bf16.gguf -m model-Q4_K_M.gguf [-m model-Q8_0.gguf ...] [-f corpus.txt | --prompts file]
@@ -24,6 +28,7 @@
 #include "ggml-alloc.h"
 #include "default-prompts.h"
 #include "quality-stats.h"
+#include "../optiq-license.h"
 
 #include <algorithm>
 #include <chrono>
@@ -916,6 +921,9 @@ static bool plot_results(const std::vector<result> & rows, const options & o) {
 }
 
 int main(int argc, char ** argv) {
+    if (optiq_print_licenses(argc, argv)) {
+        return 0;
+    }
     std::setlocale(LC_NUMERIC, "C");
     options o;
     take_options(argc, argv, o);

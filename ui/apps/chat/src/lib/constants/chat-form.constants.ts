@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 export const INITIAL_FILE_SIZE = 0;
 export const PROMPT_CONTENT_SEPARATOR = '\n\n';
 export const CLIPBOARD_CONTENT_QUOTE_PREFIX = '"';

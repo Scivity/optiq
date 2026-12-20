@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Phimoe instantiates Phi3's full/SWA graph with routed SwiGLU experts. Its
 // affine norms and attention biases are fixed graph parameters, not projections.
 static const optiq_arch optiq_arch_phimoe = {

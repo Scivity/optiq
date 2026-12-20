@@ -1,3 +1,9 @@
+<!--
+OptiQ fork modifications by Ivan K, copyright 2026.
+Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+Upstream material retains its existing license. See the repository LICENSING.md.
+-->
+
 <script lang="ts">
 	import { ChatForm } from '#lib/components/app/index.ts';
 	import { SETTINGS_KEYS, SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';

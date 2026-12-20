@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // DeepSeek V4.1: Engram, lagged mHC, shared compressed KV/top-k sources, grouped
 // output LoRA, routed experts and an ungated shared expert. A capture replays the
 // prefix: the HC pre-mix and sparse selections are additional inter-layer state.

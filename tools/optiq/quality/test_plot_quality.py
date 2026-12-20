@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Ivan K
+# SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+# See the repository LICENSING.md for mathematical and third-party material.
+
 """Check parsing of actual optiq-quality output formats without plotting dependencies."""
 
 import importlib.util

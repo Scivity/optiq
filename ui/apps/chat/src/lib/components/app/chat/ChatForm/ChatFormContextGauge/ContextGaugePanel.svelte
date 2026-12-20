@@ -1,3 +1,9 @@
+<!--
+OptiQ fork modifications by Ivan K, copyright 2026.
+Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+Upstream material retains its existing license. See the repository LICENSING.md.
+-->
+
 <script lang="ts">
 	import { colorLevelBgClass, colorLevelTextClass } from './context-gauge';
 	import ContextGaugeDetails from './ContextGaugeDetails.svelte';

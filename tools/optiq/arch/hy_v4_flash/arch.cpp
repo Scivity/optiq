@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // HY-V4 Flash: Engram, iHC, gated MLA, pooled sparse indexer and latent routed
 // experts. Routed-down is fitted in latent space; routed-up is a later stage,
 // and a differently sized shared expert is handled by the group's plain fallback.

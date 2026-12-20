@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // layer sensitivity by noise injection: how much KL divergence at the logits one unit of relative error at the
 // output of layer l costs, w_l in KLD(l, eps) ~ w_l * eps^2. Every architecture of tools/optiq/arch: the node of the
 // layer output is the one the architecture names (out_node), the layers are those of the model

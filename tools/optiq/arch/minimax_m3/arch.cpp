@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // MiniMax M3: dense and MSA block-sparse attention, learned index Q/K branches,
 // dense leading FFN layers, and routed+shared MoE. MSA selection is layer-local.
 static const optiq_arch optiq_arch_minimax_m3 = {

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Qwen3 MoE: per-head Q/K norm, a separate router stage and one routed-output
 // group. There is no shared expert in this architecture.
 static const optiq_arch optiq_arch_qwen3moe = {

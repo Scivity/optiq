@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 import { hasMarkdownStructure } from '#lib/components/app/content/MarkdownEditor/markdown-structure.ts';
 import { describe, expect, it } from 'vitest';
 

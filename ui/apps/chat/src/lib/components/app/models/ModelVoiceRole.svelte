@@ -1,4 +1,10 @@
 <!--
+OptiQ fork modifications by Ivan K, copyright 2026.
+Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+Upstream material retains its existing license. See the repository LICENSING.md.
+-->
+
+<!--
 	What kind of model with audio input a model is, as a small badge beside its name in the model picker and the Models
 	manager: a speech-to-text model that is for dictation rather than chat, or a chat model that hears and gets voice
 	messages. A model that cannot hear shows nothing. The tooltip says what the kind means. Which model transcribes

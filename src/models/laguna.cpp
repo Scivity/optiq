@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 // Laguna (poolside): sigmoid-routed MoE with a score-correction bias, one shared
 // expert, a softplus attention output gate, QK-norm, and per-layer-type RoPE
 // (YaRN on full-attention layers, plain RoPE on sliding-window layers). XS.2 is

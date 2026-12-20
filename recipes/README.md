@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # Sample recipes
 
 A recipe is the type and the method of every tensor, as YAML (format and use: *A quantized GGUF, like the vanilla one* in

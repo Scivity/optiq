@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # Architectures
 
 An architecture is one folder, `tools/optiq/arch/<name>/arch.cpp`, with one table (`optiq_arch`, `arch/arch.h`):

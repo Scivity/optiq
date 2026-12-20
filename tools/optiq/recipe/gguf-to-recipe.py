@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Ivan K
+# SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+# See the repository LICENSING.md for mathematical and third-party material.
+
 """The recipe of an existing quantized GGUF: the type of every tensor of the file, as the YAML that llama-quantize --recipe and
 optiq-layer --ol-recipe read. The weights of the layers (blk.*) in a K type or q4_0 ... q8_0 are method optiq, the other
 quantized tensors plain, the f32 and f16 tensors keep.

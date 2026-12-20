@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // DeepSeek V4: multi-stream mHC, MLA, raw/CSA/HCA attention and an optional LID
 // indexer. Compressor state is per layer: the full HC residual is the cut state.
 // APE lookup tables and integer token->expert routing tables are not matmuls.

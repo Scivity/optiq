@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Laguna: per-layer SWA/full head counts, Q/K RMSNorm, an independent softplus
 // attention gate, dense or routed+shared FFN. Gate is applied before wo.
 static const optiq_arch optiq_arch_laguna = {

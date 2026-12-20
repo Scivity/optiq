@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 /**
  * How the advanced settings are laid out: sections by topic, each with titled groups. The settings
  * themselves are the registry's (settings.constants.ts); this only says where each one goes.

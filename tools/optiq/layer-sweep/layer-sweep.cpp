@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // layer-wise quantization sweep with a carried residual stream, llama's own quantizers
 //
 // usage: llama-layer-sweep -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --gbfit 14 --ls-out sweep

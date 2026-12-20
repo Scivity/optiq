@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Ivan K
+# SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+# See the repository LICENSING.md for mathematical and third-party material.
+
 """Render optiq-quality summary logs as a comparison image (no model required)."""
 
 import argparse

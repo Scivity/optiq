@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Ivan K
+# SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+# See the repository LICENSING.md for mathematical and third-party material.
+
 # the OptiQ engine (CUDA, cuBLAS) and the per-layer driver; built only with GGML_CUDA
 if (GGML_CUDA)
     enable_language(CUDA)
@@ -13,7 +17,7 @@ if (GGML_CUDA)
 
     set(TARGET optiq-stage)
     add_executable(${TARGET} optiq-stage.cpp ../arch/registry.cpp)
-    target_link_libraries(${TARGET} PRIVATE optiq-engine llama-common ggml ggml-base ${CMAKE_THREAD_LIBS_INIT})
+    target_link_libraries(${TARGET} PRIVATE optiq-licenses optiq-engine llama-common ggml ggml-base ${CMAKE_THREAD_LIBS_INIT})
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
     add_executable(optiq-engine-test EXCLUDE_FROM_ALL ../tests/engine-streaming-test.cpp)
@@ -28,7 +32,7 @@ if (GGML_CUDA)
     add_executable(${TARGET} ../layer/optiq-layer.cpp optiq-stage.cpp ../arch/registry.cpp)
     target_compile_definitions(${TARGET} PRIVATE OPTIQ_STAGE_NO_MAIN)
     target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(${TARGET} PRIVATE optiq-engine llama-common llama ggml ggml-base ${CMAKE_THREAD_LIBS_INIT})
+    target_link_libraries(${TARGET} PRIVATE optiq-licenses optiq-engine llama-common llama ggml ggml-base ${CMAKE_THREAD_LIBS_INIT})
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 endif()
 

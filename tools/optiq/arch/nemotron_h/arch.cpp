@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Nemotron-H: each layer is ONE Mamba2, attention or FFN block. Every full-width
 // writer therefore closes the layer-input stream, not an attention/FFN midpoint.
 // Native conv, SSM scales and grouped norm tensors are not matmul projections.

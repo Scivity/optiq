@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // GLM4 MoE: optional per-head Q/K norms, dense leading layers and routed+shared
 // experts. attn_post_norm consumes the attention residual; it is not a norm of wo.
 static const optiq_arch optiq_arch_glm4_moe = {

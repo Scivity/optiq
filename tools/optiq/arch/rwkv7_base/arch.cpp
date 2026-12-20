@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Common RWKV7 time-mix contract, shared by actual RWKV7 and ARWKV7 models.
 // V from layer 0 is used by later layers: token shifts/WKV state alone are not
 // enough for residual-only injection, so the graph must replay the prefix.

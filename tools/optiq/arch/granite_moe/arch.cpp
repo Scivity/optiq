@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Granite MoE uses the Granite graph, including optional shared experts and
 // residual scaling. Stream pull is converted back to raw projection units.
 static const optiq_arch optiq_arch_granite_moe = {

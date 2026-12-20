@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # Changes against upstream llama.cpp
 
 - `src/models/optiq-cut.h` and the graph builders represented in the architecture registry: the `QS_START` /

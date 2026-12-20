@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 <p align="center"><img src="img/logo.png" alt="OptiQ" width="480"></p>
 
 # OptiQ
@@ -31,11 +37,15 @@ The tree is a trimmed llama.cpp (upstream commit `8e821c7`, CPU and CUDA backend
 to a model family (its stages, the nodes of its graph, the layer cut) is a small per-architecture entry, see
 [Architectures](#architectures).
 
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
+
 **Relation to GPTQ.** GPTQ and OptiQ start from the same object. The squared output error of a row is $`e^\top G e`$, with $`G`$ the Gram
 matrix of the inputs, which GPTQ calls the Hessian of the layer's reconstruction error. GPTQ rounds the columns of a weight one after another
 on a uniform integer grid and passes each rounding error on to the columns still to come. OptiQ keeps $`G`$ and searches the parameters of the ggml
 formats directly (codes or codebook entries, sub-block multipliers, fp16 scales), scoring every move on the exact empirical distribution of the output error and not
 only on its second moment, so the worst tokens are protected as well. The result is an ordinary GGUF.
+
+<!-- END mathematical exposition. -->
 
 - [What it optimises](#what-it-optimises)
 - [The search](#the-search)
@@ -49,6 +59,9 @@ only on its second moment, so the worst tokens are protected as well. The result
 - [Repository layout](#repository-layout)
 - [Changes against upstream llama.cpp](#changes-against-upstream-llamacpp)
 - [Verification](#verification)
+- [Licensing](#licensing)
+
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
 
 ## What it optimises
 
@@ -280,6 +293,8 @@ plus residual drift in writer units. First positions retain only quantization er
 
 `OPTIQ_CHECK=1` recomputes $`\kappa_2`$ from the group buffer after every member and compares it with the engine's own
 value: the relative difference is $`10^{-14}`$ in the runs of [docs/verification.md](docs/verification.md).
+
+<!-- END mathematical exposition. -->
 
 ## The pipeline
 
@@ -726,4 +741,15 @@ Checks cover quantization layouts, output groups, batched decode, historical rea
 
 Details: [docs/verification.md](docs/verification.md).
 
-Upstream llama.cpp is MIT licensed (`LICENSE`); the OptiQ code follows it.
+## Licensing
+
+OptiQ is by Ivan K (aka srose69 and srs6901). The author's changes to
+inherited llama.cpp and ggml files are under MITNC. Original OptiQ files
+and mathematical descriptions are under OptiQ-RG-1.0. Section 3 covers
+mathematical descriptions. Inherited code retains its original licenses.
+
+The [license index](LICENSE) lists the full texts in [licenses/](licenses/).
+See [LICENSING.md](LICENSING.md) for scope and [GRANTS.md](GRANTS.md) to
+request additional permission.
+Run `optiq-layer --license`, `optiq-stage --license` or
+`optiq-quality --license` to print the embedded license texts.

@@ -1,3 +1,7 @@
+# OptiQ fork modifications by Ivan K, copyright 2026.
+# Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+# Upstream material retains its existing license. See the repository LICENSING.md.
+
 define_property(GLOBAL PROPERTY LICENSE_TEXT
     BRIEF_DOCS "Embedded licenses"
     FULL_DOCS  "Global string containing all aggregated licenses"
@@ -8,6 +12,7 @@ function(license_add_file NAME FILE)
         set(FILE "${CMAKE_CURRENT_SOURCE_DIR}/${FILE}")
     endif()
     if(EXISTS "${FILE}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FILE}")
         set(TITLE "License for ${NAME}")
         string(REGEX REPLACE "." "=" UNDERLINE "${TITLE}")
         file(READ "${FILE}" TEXT)

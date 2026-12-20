@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 import { CWD_COMMAND_NAME } from '#lib/constants/index.ts';
 import { ChatFormCommandAction, KeyboardKey } from '#lib/enums/index.ts';
 import type { ChatFormCommand } from '#lib/types/index.ts';

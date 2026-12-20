@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Muse Glimmer: normalized embeddings, Q/K norm, attention gate, dense SwiGLU
 // and post-projection RMS norms with epsilon=1e-8. Residual distance cannot be
 // added in pre-norm output units, so these writers use normalized-ray pull only.

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Mistral Large4: MLA, shared KV, shared DSA top-k, LeRoPE and SSMax. Indexer
 // Q/K LayerNorm and SSMax are not per-head RMSNorm consumers of their projections.
 static const optiq_arch optiq_arch_mistral_large4 = {

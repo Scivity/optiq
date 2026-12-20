@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // qwen4exp (Qwen3.8 / Qwen4 series): HC hybrid of gated delta net and attention, optional PLE, dense or gated-shared MoE FFN
 //
 // the residual stream is hc streams wide and enters through hc_init; the hc_* weights are the mixers around each block

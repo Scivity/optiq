@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 #pragma once
 
 // Layer range of the OptiQ tools. QS_START / QS_STOP cut the graph to the layers [first, last]: the layers below `first`

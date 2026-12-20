@@ -1,4 +1,8 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Ivan K
+# SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+# See the repository LICENSING.md for mathematical and third-party material.
+
 # build the OptiQ tools: quantize, imatrix, perplexity / KL divergence, gguf-split and the analysis tools, llama-server and llama-mtmd-cli
 #   ./build.sh            CUDA for the native GPU arch plus the CPU backend
 #   CUDA=0 ./build.sh     CPU only

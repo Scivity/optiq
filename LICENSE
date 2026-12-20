@@ -1,21 +1,25 @@
-MIT License
+OptiQ repository licensing
 
-Copyright (c) 2023-2026 The ggml authors
+Copyright (c) 2026 Ivan K (aka srose69 and srs6901)
+for original OptiQ material and modifications made in this fork.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+The applicable license follows the material:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+  Fork modifications to inherited llama.cpp and ggml files
+    MITNC-1.0. See licenses/LicenseRef-MITNC-1.0.txt.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+  Original OptiQ files, including optiq-quality
+    OptiQ Restricted Grant (OptiQ-RG-1.0), Sections 1 and 2.
+    See licenses/LicenseRef-OptiQ-Restricted-1.0.txt.
+
+  Original mathematical exposition
+    OptiQ Restricted Grant (OptiQ-RG-1.0), Sections 1 and 3.
+    See licenses/LicenseRef-OptiQ-Restricted-1.0.txt.
+
+  Inherited llama.cpp and ggml material
+    MIT. See licenses/MIT-ggml.txt for the original copyright and
+    permission notices. Other third-party material follows its own notices.
+
+See LICENSING.md for the scope of each grant, combined builds and
+mathematical exposition in or recoverable from the implementation.
+See GRANTS.md to request additional permissions or alternative terms.

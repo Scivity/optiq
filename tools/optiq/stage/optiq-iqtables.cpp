@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // the grids of the I-quants on the host: the tables of ggml are static to its files, so ggml-common.h is included here for them
 // and they are handed out as entries of 8 magnitude bytes (the 4-wide grids of IQ3_* in the low 4 bytes)
 #define GGML_COMMON_IMPL_CPP

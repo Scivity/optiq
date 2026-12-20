@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // MiniMax M2 normalizes each complete Q/K projection BEFORE reshaping into heads.
 // The grouping is all query channels / all key channels, not per attention head.
 static const optiq_arch optiq_arch_minimax_m2 = {

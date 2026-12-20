@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // per-layer activation statistics for qwen4exp: residual vs block deltas, expert sums, router usage
 //
 // usage: llama-act-stats -m model.gguf -f text.txt -c 512 -ngl 99 --act-chunks 16 --act-out act

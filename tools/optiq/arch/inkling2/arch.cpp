@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // inkling2 (Inkling 2): short-convolved attention, MoE feed-forward without a shared expert, and attention residuals over
 // blocks: a layer reads a learned mix of the inputs of the earlier block starts and of its own stream, so the state between
 // layers is the stream plus those inputs (`blocks`)

@@ -1,6 +1,14 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # Engine implementation
 
 `tools/optiq/stage/optiq-engine.cu`, driven by `optiq-stage.cpp`.
+
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
 
 - **One block per row** for the descent. Non-grid rows of 512, 1024, 2048 and 4096 weights use `k_k2_reg` when its shared-memory request fits:
   a thread owns groups of four consecutive weights (`float4` loads of $`G`$, $`G_{jj}`$, $`G_{bb}`$), keeps $`g`$, the
@@ -13,6 +21,8 @@
   entries of $`G_{jj}`$. Tier 3 reads $`w_d = G_{bb}u_d`$ and $`w_m = G_{bb}u_m`$, which the moves maintain incrementally;
   for rows of 512 weights the vectors $`z = G_{:,b}u`$ are kept in shared memory, so an fp16 move updates $`g`$ with one
   vector instead of 256 rows of $`G`$.
+<!-- END mathematical exposition. -->
+
 - **Host.** Every worker thread has its own default stream (`--default-stream per-thread`), cuBLAS handle and cached
   device state; memory comes from the stream-ordered pool (`cudaMallocAsync`, no device-wide synchronisation on
   free). The expert path defaults to four workers per device. The output-group path admits concurrent shards according
@@ -24,12 +34,16 @@
   The host side of a member (gather on all cores, imatrix start, its error) runs `OPTIQ_AHEAD` members ahead of the device.
 - **Gram matrices** are built with cuBLAS SGEMM in fp32 with the $`1/T_O`$ normalisation (shrunk as described next for slices with $`T < n`$); reductions that feed the
   saddle points use two-float compensated sums.
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
+
 - **Shrinkage of $`G`$ for slices that few tokens reach.** With $`T < n`$ tokens $`G`$ has rank at most $`T`$: $`\kappa_2`$ is blind to
   the directions outside the span of the tokens, and a move along one of them costs nothing (an fp16 scale can run
   away to a value that is exact on the sample and meaningless elsewhere). For such slices $`G`$ is replaced by
   $`G_{\mathrm{eff}} = (1-\rho)\,G + \rho\,\mathrm{diag}(G)`$ with the Ledoit-Wolf intensity $`\rho`$ of the estimator of
   $`S = (c \circ A)^{\top}(c \circ A)/T`$ (the summed sampling variances of its off-diagonal entries over their squared
   size; $`\rho = 1`$ for one token), a closed form without tuned constants. Slices with $`T \ge n`$ keep the exact $`G`$.
+
+<!-- END mathematical exposition. -->
 
 ## Memory and transfers
 

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Guards the model selector's sections: the server's models are listed directly, and sit in an
 // Other models section only beside favorites or loaded models, which are sections of their own.
 

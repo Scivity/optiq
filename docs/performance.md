@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # Performance
 
 Historical benchmark (before the current stage tables and reference capture): one server with 2 GPUs of sm_89 with 48 GB each, CUDA 12.4. Model: Qwen4-35B-A3B bf16. Sample set: about 1.0 M tokens

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Qwen3Next: packed or split GDN inputs, recurrent conv/state, gated full
 // attention, fused or split expert gate/up, and a learned scalar shared gate.
 static const optiq_arch optiq_arch_qwen3next = {

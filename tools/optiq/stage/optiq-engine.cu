@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // OptiQ GPU search for K-quants, legacy blocks and IQ codebooks on real inputs.
 //
 // For a row x with error e the output error on token t is D_t = c_t (A_t . e) + R_t, where A are the real inputs of the
@@ -255,8 +259,10 @@ __device__ __forceinline__ float oq_v(const oq_fmt & F, int q) {
 }
 __device__ __forceinline__ float oq_dv(const oq_fmt & F, int q, int dq) { return F.lut ? oq_table(F, q + dq) - oq_table(F, q) : (float) dq; }
 
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The fp16 scale a line search lands on: the nearest fp16 to nv; for a power-of-two scale (MXFP4) the better of the two powers
 // of two around it for the quadratic change 2 delta lin + delta^2 quad of the objective (positive: the sign is in the codes)
+// END mathematical exposition.
 __device__ __forceinline__ __half oq_scale_to(const oq_fmt & F, float nv, float hv, float lin, float quad) {
     if (!F.pow2) return __float2half_rn(nv);
     const float lo_min = 5.9604645e-8f, hi_max = 32768.0f;  // 2^-24 and 2^15: the powers of two fp16 has

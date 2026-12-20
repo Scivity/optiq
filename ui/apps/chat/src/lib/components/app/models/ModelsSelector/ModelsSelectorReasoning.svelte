@@ -1,4 +1,10 @@
 <!--
+OptiQ fork modifications by Ivan K, copyright 2026.
+Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+Upstream material retains its existing license. See the repository LICENSING.md.
+-->
+
+<!--
 	The chat's reasoning effort, at the foot of the model picker: one row with the level in use, which opens the levels
 	under it, sliding open and shut (CollapsibleSection). `menu` is the desktop dropdown's (its rows are menu items),
 	`list` the phone sheet's, an inset group that opens in place.

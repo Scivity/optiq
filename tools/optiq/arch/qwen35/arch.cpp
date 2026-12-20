@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // qwen3 (dense, full attention only), qwen35, qwen35moe (Qwen3.5, Qwen3.6): gated delta net layers and full attention layers,
 // dense FFN or MoE with a gated shared expert. One table serves all: a layer skips what it does not have (fused or separate projections, dense or
 // MoE feed-forward)

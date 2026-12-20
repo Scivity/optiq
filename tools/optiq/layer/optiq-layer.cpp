@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // OptiQ over layers in one process: the model is loaded once, the quantized residual stream is carried from layer to
 // layer (or the quantized prefix is replayed when required), inputs use RAM or temporary file mappings, several sequences are decoded
 // in one batch, and the quantized tensors are swapped into the loaded model, so nothing is reloaded between stages and layers
@@ -39,6 +43,7 @@
 #include "optiq-reference.h"
 #include "optiq-drift.h"
 #include "optiq-pull-geometry.h"
+#include "../optiq-license.h"
 #include "../arch/arch.h"
 #include "../recipe/recipe-yaml.h"
 
@@ -262,8 +267,10 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
     }
     const optiq_capture_layout layout(*a, g2, g3);
     const size_t old = d->captured, elements = layout.elements();
+    // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
     // a folded writer: its inputs are summed over the visits (the errors of the visits add up at the exit of the core); the base
     // it writes onto is the one of the last visit, which holds what the earlier visits left: what the summed output takes back
+    // END mathematical exposition.
     const bool base = key == "stream_mid" || key == "stream_entry";
     if (C.fold_dense || (C.fold_group && base)) {
         if (d->C <= 0) throw std::runtime_error("invalid dense loop fold width: " + key);
@@ -345,6 +352,10 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
         });
 }
 
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
+// For each physical token and expert, sum the expert input weighted by the
+// routing coefficient over every visit and slot that selects that expert.
+// END mathematical exposition.
 // Each batch owns a sparse union of (physical token, expert) rows. No visit axis.
 static void fold_route(int visit, const std::string & name) {
     auto & p = C.pending.at(visit);
@@ -2242,6 +2253,11 @@ static int main_impl(int argc, char ** argv) {
                 }
                 run_all(enter,nullptr,&blocks_in);
                 C.measure_exit=false;
+                // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
+                // Accept a candidate only if its summed squared distance from the
+                // original core exit, over the same tokens and channels, is finite
+                // and at most the distance of the current rows.
+                // END mathematical exposition.
                 const bool accept=std::isfinite(C.measured_loss) && C.measured_loss<=baseline_loss;
                 if (accept && next.first >= 0) {
                     next_layer = next.first; next_stage = next.second; next_loss = C.measured_loss;
@@ -2460,6 +2476,9 @@ static int main_impl(int argc, char ** argv) {
 }
 
 int main(int argc, char ** argv) {
+    if (optiq_print_licenses(argc, argv)) {
+        return 0;
+    }
     int result = 1;
     try { result = main_impl(argc, argv); }
     catch (const std::exception & e) { LOG_ERR("optiq-layer: %s\n", e.what()); }

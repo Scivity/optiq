@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // GLM5-Next: KDA with separate Q/K/V convs and two-stage F/G gates, nope MLA
 // with grouped K/V up-projections, k-pool DSA and mHC. Indexer selections can be
 // reused by subsequent layers, so replay the prefix instead of dropping prev_sel.

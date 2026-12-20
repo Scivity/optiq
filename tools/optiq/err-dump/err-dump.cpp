@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // dump element-wise quantization errors of one layer of qwen4exp, for checking error distribution models
 //
 // usage: llama-err-dump -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --ed-imat imatrix.gguf --ed-chunks 4 \

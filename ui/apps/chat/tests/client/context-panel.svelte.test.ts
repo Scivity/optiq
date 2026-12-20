@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 // Guards how the context panel opens: a phone shows it in a drawer, while a wider screen opens a
 // popover from the gauge on click (not on hover) and closes it on Escape or a click outside.
 

@@ -1,3 +1,7 @@
+# OptiQ fork modifications by Ivan K, copyright 2026.
+# Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+# Upstream material retains its existing license. See the repository LICENSING.md.
+
 cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit target directories.
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
@@ -197,7 +201,10 @@ llama_option_depr(WARNING     LLAMA_CANN                GGML_CANN)
 llama_option_depr(WARNING     LLAMA_CURL)
 
 include("cmake/license.cmake")
-license_add_file("llama.cpp" "LICENSE")
+license_add_file("llama.cpp" "licenses/MIT-ggml.txt")
+license_add_file("the OptiQ repository and its licensing scope" "LICENSE")
+license_add_file("modifications to inherited files under MITNC-1.0" "licenses/LicenseRef-MITNC-1.0.txt")
+license_add_file("original OptiQ code and mathematical exposition" "licenses/LicenseRef-OptiQ-Restricted-1.0.txt")
 
 #
 # compile options

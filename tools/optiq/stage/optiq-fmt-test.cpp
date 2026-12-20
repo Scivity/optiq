@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // Checks K, legacy and IQ layouts against ggml: quantize random rows, unpack and pack again (the bytes must
 // come back unchanged) and rebuild the weights from the unpacked fields with the engine's formula (they must equal
 // ggml's dequantization)

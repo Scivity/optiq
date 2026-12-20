@@ -1,0 +1,127 @@
+OptiQ Restricted Grant (OptiQ-RG-1.0)
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+
+Copyright (c) 2026 Ivan K (aka srose69 and srs6901).
+
+1. Scope and eligible recipients
+
+This grant applies to the original OptiQ code and original mathematical
+exposition identified in LICENSING.md.
+
+"Excluded Party" has the meaning given in Section 2 of MITNC-1.0,
+reproduced in licenses/LicenseRef-MITNC-1.0.txt. An "eligible recipient"
+is a person or entity that is not an Excluded Party. The exclusions,
+rights reservations, text-and-data-mining opt-outs, and restrictions on
+onward transfer in Section 2 apply to all material under this grant.
+An Excluded Party receives no permission under this grant, directly or
+through another recipient.
+
+The eligibility rules, reserved uses, and onward-transfer restrictions
+in Section 2 of MITNC-1.0 control in case of conflict on those subjects.
+On other matters, this grant controls.
+
+2. Software
+
+An eligible recipient may use, copy, modify, and distribute the original
+OptiQ code subject to the incorporated MITNC-1.0 terms and the conditions
+below. You may pass on the covered code to eligible recipients under
+this grant. Sublicensing under different terms is not permitted.
+
+When distributing the covered code or a modified version, retain all
+applicable copyright and license notices and include the text of this
+grant and the incorporated MITNC-1.0 license. Clearly identify and date
+your modifications and license the covered code and your modifications
+under this same grant.
+
+If you distribute a combined work incorporating the covered code, you
+must also license the combined work as a whole under this grant to the
+extent you control the necessary rights. Retain the licenses and notices
+of separately licensed components. You may distribute the combined work
+only if you can meet these conditions and the terms of those components.
+Merely distributing separate, independent works together does not make
+them a combined work under this section.
+
+When distributing object code, make the complete corresponding source
+available to eligible recipients when they receive the object code, at
+no additional charge. Corresponding source includes the preferred form
+for modifying the covered work, with the source code, build files, and
+scripts needed to build, install, run, and modify the distributed version.
+Standard system libraries and general-purpose tools are excluded.
+
+If you modify the covered code and allow eligible users to interact
+with that modified version over a network, give those users a prominent
+offer to download the complete corresponding source of that version
+at no charge.
+
+The source-availability and redistribution conditions apply within
+the class of eligible recipients and do not extend any rights to an
+Excluded Party. The reference to MITNC-1.0 incorporates its terms.
+It does not offer a separate MITNC-1.0 or AGPLv3 license for the original
+OptiQ code.
+
+3. Mathematical exposition
+
+An eligible recipient may copy and share the author's original
+mathematical exposition in unchanged form for noncommercial purposes,
+with attribution and preservation of the applicable notices. An eligible
+recipient may make private noncommercial adaptations. Commercial use or
+sharing an adaptation requires separate written permission, except as
+provided below for incidental source comments and docstrings.
+
+This section covers copyrightable exposition in documentation, comments,
+and docstrings. It also covers copyrightable exposition that can be
+clearly reconstructed from the implementation where no separate written
+description is available.
+
+An eligible recipient may keep, copy, update, and redistribute incidental
+mathematical comments and docstrings solely as part of source code used
+or distributed in compliance with Section 2, including for commercial
+use. This permission does not extend to separate publication or reuse
+of the mathematical exposition.
+
+This section grants no exclusive rights over an abstract mathematical
+method, idea, or formula and provides no separate license under
+CC BY-NC-ND 4.0.
+
+4. Individual exceptions
+
+Requests may be discussed in an issue. To request an exception, submit
+a pull request adding an entry to GRANTS.md. The exception takes effect
+only when Ivan K explicitly approves it in writing and the approved
+entry is merged into GRANTS.md. Each exception applies only to the
+recipient, material, and uses identified in the approved entry and is
+limited to rights Ivan K has authority to grant.
+
+5. Other material and earlier grants
+
+The author's modifications to inherited llama.cpp and ggml files remain
+licensed under MITNC-1.0. Upstream and third-party material retains its
+own licenses and notices. This grant does not revoke earlier valid
+license grants or restrict rights under applicable statutory exceptions.
+
+6. Termination and severability
+
+Any exercise of rights outside the terms of this grant automatically
+terminates your rights under this grant. Compliant downstream recipients
+retain their rights. An eligible recipient who cures an unintentional
+breach within 30 days of written notice has its rights reinstated.
+This cure period does not apply to a breach of the Excluded Party
+restrictions, including the restrictions on onward transfer, regardless
+of any cure provision in the incorporated MITNC-1.0 terms.
+
+If a provision is held unenforceable, it applies to the maximum extent
+permitted by law. The remaining provisions stay in effect. To the extent
+permitted by law, no permission is deemed granted to an Excluded Party
+as a result of that determination.
+
+7. Disclaimer of warranty and limitation of liability
+
+ALL MATERIAL COVERED BY THIS GRANT (INCLUDING SOFTWARE, MATHEMATICAL
+EXPOSITION, AND ANY EXCEPTION GRANTED THROUGH GRANTS.MD) IS PROVIDED
+"AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT
+OF, OR IN CONNECTION WITH THE MATERIAL OR THE USE OR OTHER DEALINGS IN
+THE MATERIAL.

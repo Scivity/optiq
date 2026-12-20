@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ivan K
+SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+See the repository LICENSING.md for mathematical and third-party material.
+-->
+
 # optiq-quality
 
 `optiq-quality` measures how far a quantized model is from its reference, position by position, and reports TV, CVaR and LDD,
@@ -70,6 +76,8 @@ CVaR 10 % and 1 % TV, geomean LDD and confident flips; and a table of sizes and 
 A bracket is the change of that number against the stock quant of the same format (`OptiQ-AD-Q4_K_M` against `AD-Q4_K_M`): a ratio where higher is better (preserved continuations,
 the chance to stay on the path), a relative change for the others. The arrow in a title says which way is better. The quants are numbered by descending bpw. The logo, the
 background and the palette are those of `img/logo.png`. Python 3.10 or newer.
+
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
 
 ## Why not perplexity and KL divergence
 
@@ -205,6 +213,8 @@ vocabulary has chosen anything: it does not need the quantized model to flip a t
 
 **Scope.** The guarantee is for the move of the state under the reference's output matrix. The error of a quantized output matrix,
 $`(\hat u_j - u_j)\cdot\hat h`$, is not in $`\lVert \hat h - h\rVert`$.
+
+<!-- END mathematical exposition. -->
 
 ## The tokens that changed
 

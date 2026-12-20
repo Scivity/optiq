@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 /**
  * Which microphone to record from. `auto` keeps the system's default input, except a
  * Bluetooth headset's: recording from its microphone switches the headset into its

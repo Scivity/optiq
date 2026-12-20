@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 // Guards how the model picker shows each model's part in voice input: a badge for a
 // speech-to-text model and for a chat model that hears, nothing for one that can't, and a
 // microphone among the row's actions that is lit on the model that transcribes dictation

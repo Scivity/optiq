@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 // Model UI's constants, from ui/apps/chat's src/lib/constants (css-classes, icons, ui, huggingface,
 // models-discover-download and model-compatibility).
 import { ModelCapability, ModelModality } from './enums.js';

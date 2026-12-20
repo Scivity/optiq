@@ -1,3 +1,7 @@
+// OptiQ fork modifications by Ivan K, copyright 2026.
+// Ivan K's modifications are licensed under LicenseRef-MITNC-1.0.
+// Upstream material retains its existing license. See the repository LICENSING.md.
+
 // Tables the way models write them: mixed column alignment, code and links in
 // cells, numbers meant to line up, a cell that wraps, escaped pipes and empty
 // cells, and one table too wide for the chat column.

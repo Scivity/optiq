@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // gemma4 (Gemma 4: dense, MoE and the small models with per-layer embeddings): attention with optional shared KV, a dense
 // feed-forward and, in the MoE models, routed experts next to it (no shared expert: the dense feed-forward is a separate
 // branch). The routed experts are a group of their own scored at the MoE output before its post norm.

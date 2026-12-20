@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ivan K
+// SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
+// See the repository LICENSING.md for mathematical and third-party material.
+
 // OptiQ for one architecture stage: search K, legacy or IQ formats against the inputs
 // dumped over the sample set (with the earlier stages already swapped in); optiq-layer calls it for every stage
 //
@@ -21,6 +25,7 @@
 #include "optiq-residual.h"
 #include "optiq-conv-fold.h"
 #include "optiq-reference.h"
+#include "../optiq-license.h"
 
 #include <algorithm>
 #include <array>
@@ -2403,6 +2408,9 @@ static int main_impl(int argc, char ** argv) {
     return optiq_run_stage_buffered(layer, stage, device, D, nullptr, out, g_qtype);
 }
 int main(int argc, char ** argv) {
+    if (optiq_print_licenses(argc, argv)) {
+        return 0;
+    }
     int result = 1;
     try { result = main_impl(argc, argv); }
     catch (const std::exception & e) { fprintf(stderr, "optiq-stage: %s\n", e.what()); }
