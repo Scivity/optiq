@@ -10,3 +10,5 @@ recipes/*
 !recipes/LFM2.5-8B-A1B-UD-Q4_K_XL.yaml
 !recipes/LFM3-1.7B-Q4_K_M.yaml
 .vscode/
+patches/
+*.diff

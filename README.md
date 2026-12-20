@@ -8,8 +8,9 @@ against the empirical distribution of the output error over a sample set of toke
 GGUF, the size of the stock quantization with the same recipe.
 
 **Searched formats:** `Q2_K`–`Q6_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`,
-`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS` ([details](#supported-formats)).
-Only staged layer tensors are searched; embeddings, the output head and unstaged tensors use the recipe's stock or keep policy.
+`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS` and `MXFP4` ([details](#supported-formats)).
+Only staged layer tensors are searched. Unsearched tensors follow the recipe's stock or keep policy, and unsearched
+tensors that are already quantized are copied from the source GGUF.
 Routers are searched in their own stages before expert inputs are captured.
 
 > [!IMPORTANT]
@@ -364,6 +365,8 @@ IQ formats have dedicated moves:
 | IQ3_XXS | 256 | 32 | 4-weight codebook entries; even sign parity per 8 weights |
 | IQ3_S | 256 | 32 | 4-weight codebook entries; free signs |
 
+MXFP4 uses one shared E8M0 power-of-two scale per block of 32 E2M1 values.
+
 `optiq-fmt-test` checks all supported layouts against ggml: byte-exact unpack/repack and independently decoded values.
 
 ## Build and usage
@@ -450,7 +453,8 @@ change that). A model in several files gets every file as `-m` (the first) and a
 `--ol-model`. `CUDA_VISIBLE_DEVICES=0` keeps it on one card (otherwise all cards are used). You see one line per tensor
 (`blk.3.ffn_up.weight rows ... mean kappa2 ...`) and `layer N done in ... s` per layer. The result is in `rows/`: one
 `<tensor>.q` per searched tensor and `rows/optiq.yaml`, the recipe of what was actually searched. A model can be searched in parts:
-the runs into the same `rows/` (`--ol-from 0 --ol-to 19`, then `--ol-from 20 --ol-to 39`) are merged in `rows/optiq.yaml`.
+resume with `--ol-from N --ol-load-rows rows` to carry the already searched prefix into the next part. For
+`inkling2_loop`, the starting layer must be at or before the first physical layer of the core.
 
 **Step 5. The GGUF.** The same `llama-quantize` as in step 3a, with the recipe and the rows:
 
@@ -459,8 +463,8 @@ llama-quantize --recipe recipe.yaml --optiq-dir rows models/model-bf16.gguf mode
 #  -> model-optiq-Q4_K_M.gguf   (the format is added to the name; with --keep-split: model-optiq-Q4_K_M-00001-of-0000N.gguf)
 ```
 
-It prints `OptiQ rows (q4_K)` on every tensor that took the rows from step 4, the others are quantized by ggml. Every
-option of `llama-quantize` works (`--imatrix`, `--tensor-type`, `--keep-split`, `--override-kv`, ...).
+It prints `OptiQ rows (q4_K)` for tensors that use those rows. The export rules for other tensors are described under
+[A quantized GGUF](#a-quantized-gguf-like-the-vanilla-one).
 
 **Step 6. Measure it** against the bf16 model, with the stock file next to it. `optiq-quality` ([docs/optiq-quality.md](docs/optiq-quality.md)): the bf16 model answers 150 built-in chat prompts
 (25 languages, the usual kinds of tasks) greedily, and every quantized model is compared with it at every position of the answer:
@@ -503,6 +507,10 @@ results (default `rows`). `--ol-type` selects any [supported format](#supported-
 type per tensor instead (below). `--ol-par N` decodes N sequences per batch (default 4), `--ol-seed` the random sample
 set, `--ol-device` one GPU (default all; `CUDA_VISIBLE_DEVICES=0` keeps a small model on one card). `--ol-no-quant --ol-dir dir` only captures the stage inputs to `dir/L<layer>.s<stage>/` for analysis.
 
+`--ol-imatrix path` supplies statistics from `llama-imatrix` for the K-quant search's starting point. For tensors without
+a usable entry, the search uses moments from its own captures. To also use the matrix for stock quantization during
+export, pass it to `llama-quantize --imatrix`.
+
 **One stage from dumped inputs**
 
 The standalone `optiq-stage --qtype` parser currently accepts `q2_K` through `q6_K`. Its disk-input path has no paired
@@ -523,7 +531,7 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 |---|---|
 | `OPTIQ_DEVICES` | use at most this many GPUs |
 | `OPTIQ_WORKERS` | worker threads per device for experts (default 4) |
-| `OPTIQ_SHARDS` | MoE group: minimum row shards (default at least devices × `OPTIQ_GROUP_WORKERS`; more when rows do not fit) |
+| `OPTIQ_SHARDS` | MoE group: requested minimum number of row shards (default 1; the memory budget can require more) |
 | `OPTIQ_AHEAD` | MoE group: members gathered on the CPU ahead of each shard (default 4; each holds one member's input rows, subject to the host memory gate) |
 | `OPTIQ_GROUP_WORKERS` | MoE group: row shards of the MoE group that run at the same time on a device (default 2; 1: one shard per device and one engine call at a time; every shard gathers and uploads its own copy of a member, so the group builds slower) |
 | `OPTIQ_J_STALL` | phase 1 stops when the count of broken rows has not reached a new minimum in this many iterations in a row (default 4, 0 never) |
@@ -537,7 +545,7 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 
 | variable | effect |
 |---|---|
-| `OPTIQ_RAM_MB` | RAM budget for dumps and carried streams (default 75% of what is available; 0: everything in file mappings) |
+| `OPTIQ_RAM_MB` | RAM budget for OptiQ buffers, including pinned staging (default 75% of what is available); eligible buffers spill to file mappings |
 | `OPTIQ_RAM_RESERVE_MB` | memory that is never handed out (default the larger of 8 GiB and a twelfth of the memory) |
 | `OPTIQ_RAM_CEILING_MB` | ceiling of the resident memory of the process (default 80% of the memory the machine reports) |
 | `OPTIQ_RAM_WAIT_S` | how long a reservation waits for memory before it goes on (default 120) |
@@ -548,6 +556,10 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_TILE_MB` | size of one of the two activation tiles (default 32 MiB) |
 | `OPTIQ_VRAM_MB` | cap on the engine workspace of one call (also limited by the free memory less 512 MiB) |
 | `OPTIQ_POOL_KEEP_MB` | what the device memory pool keeps after a free (default 1024) |
+| `OPTIQ_RESIDENT` | by default, load the active graph's layer weights onto GPUs as needed. Set to `0` for standard llama weight placement and to use `--override-tensor` |
+| `OPTIQ_RESIDENT_MARGIN_MB` | free GPU memory to leave when placing layer weights (default 1024 MiB) |
+| `OPTIQ_A16` | set to `0` to keep dense search inputs in FP32 where the layer driver would use BF16 |
+| `OPTIQ_TF32` | set to `1` to enable TF32 for the engine's FP32 GEMMs on supported GPUs. This can change the searched rows |
 | `OPTIQ_STREAM` | `1` forces tiled activation transfers, `0` the resident path; unset: automatic |
 | `OPTIQ_NO_PIN` | do not register big activation matrices with the driver (staging copy instead) |
 | `OPTIQ_HUGEPAGES` | 2 MiB pages for the big RAM blocks (off by default: with the memory full of page cache every fault compacts it and the capture slows down) |
@@ -596,9 +608,10 @@ A layer can be taken up again from rows already written: `--ol-from N --ol-load-
 (all searched tensors must be there, the same model, recipe, sample and seed) and recomputes the carried stream through them; the recipe
 `<out>/optiq.yaml` is rewritten after every layer.
 
-**A quantized GGUF, like the vanilla one.** `llama-quantize` writes the file (also in shards, with `--keep-split`) and
-OptiQ supplies the rows of the tensors it searched; everything else goes through the vanilla rules, so every option of
-`llama-quantize` (the ftype mixes, `--tensor-type`, `--tensor-type-file`, `--imatrix`, `--target-bpw`, ...) works as before.
+#### A quantized GGUF, like the vanilla one
+
+`llama-quantize` writes the file, with `--keep-split` available for sharded output. With a BF16 source, OptiQ supplies
+the searched rows and the stock quantizer handles the remaining tensors according to the recipe.
 The types of the tensors come from a **recipe**, a YAML file. The recipe of a stock file that is already quantized
 (unsloth's `UD-*`, for example) is read off the file by `python tools/optiq/recipe/gguf-to-recipe.py <file> > recipe.yaml`,
 where the file is a path or `hf://<owner>/<repo>/<file>.gguf` (the header only is fetched, by range requests; `HF_TOKEN` for a
@@ -607,7 +620,7 @@ private repository), and OptiQ then quantizes with exactly its types:
 ```bash
 # 1. the recipe the vanilla rules give (a dry run); edit it if you like
 llama-quantize --dry-run --recipe-out recipe.yaml [options] model-bf16.gguf Q4_K_M
-# 2. OptiQ searches staged tensors marked method: optiq (supported K, legacy and IQ types)
+# 2. OptiQ searches staged tensors marked method: optiq
 optiq-layer -m model-bf16.gguf -f pansophia.txt -c 512 -ngl 99 --ol-model model-bf16.gguf --ol-recipe recipe.yaml
 # 3. the GGUF: the rows of OptiQ where there are any, the vanilla quantization elsewhere (same options as in 1)
 llama-quantize --optiq-dir rows [options] model-bf16.gguf model-Q4_K_M.gguf Q4_K_M
@@ -623,12 +636,13 @@ tensors:                      # first match is by exact name
   - {name: output_norm.weight, type: f32, method: keep}
 ```
 
-`method` is `optiq` (the OptiQ search), `plain` (ggml), `keep`, or `rows` (`optiq-layer` only: the rows of the tensor are taken as they are from `--ol-load-rows`, `<tensor>.q`, and its stages are not run, for a layer that is already searched); without it a supported K, legacy or IQ type on a layer matrix is `optiq`, any other
+`method` is `optiq` (the OptiQ search), `plain` (ggml), `keep`, or `rows` (`optiq-layer` only: the rows of the tensor are taken as they are from `--ol-load-rows`, `<tensor>.q`, and its stages are not run, for a layer that is already searched); without it a supported search format on a layer matrix is `optiq`, any other
 type `plain`. `llama-quantize --recipe recipe.yaml` reads the same file as per-tensor type overrides (`--tensor-type` on the
 command line wins), and `--recipe-out` writes it, also from a real run. `optiq-layer` writes the recipe of what it
-quantized to `rows/optiq.yaml`, which `llama-quantize --optiq-dir` takes as authoritative for those tensors. A tensor that
-Unsearched tensors (embeddings, the output head, unstaged tensors and the MTP block) follow the recipe's stock or keep policy.
-The size of the file equals that of the vanilla quantization with the same recipe.
+quantized to `rows/optiq.yaml`, which `llama-quantize --optiq-dir` takes as authoritative for those tensors.
+With a quantized source such as Q8_0 or MXFP4, the layer driver keeps a searchable source type when its blocks are
+no larger per weight than the requested type. Export installs the searched rows even when the source and output types
+match. Already quantized tensors without an entry in the OptiQ manifest are copied byte for byte.
 
 **Name and metadata of the export.** The name of the file ends with its format, which is where the Hugging Face parser
 looks for it: whatever output name is given gets `-<FTYPE>` (if it does not end with it already, or with a format label of

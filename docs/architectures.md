@@ -63,12 +63,11 @@ Details that follow from the models:
   computing their own. The graph of such a layer starts at the layer it reads from, and the stream entering that layer
   is kept from the sweep. Their `attn_k` / `attn_v` are not used by the graph and get the plain quantization.
 - **Looped models (Inkling 2 Mini, `inkling2_loop`).** The core layers $`[s, e)`$ run $`P`$ times, once per pass, with the same
-  weights, and the passes depend on each other through a bank of the earlier pass. The weights of a core layer therefore see
-  the inputs of every pass: the driver runs the whole graph from the embeddings (the layers below are already quantized),
-  dumps a core weight on every use (the nodes of the later passes are named after the cache slot, which is mapped back to
-  the physical layer), and stops the graph when the stage has all $`P`$ visits. A group stage treats the visits as more
-  samples. The layers outside the core run once. Layers of the cache slots are placed on the devices of the layers whose
-  weights they use, so `-ts` splits the physical layers.
+  weights, and the passes depend on each other through a bank of the earlier pass. Core stages build all passes in one
+  graph from the carried prelude output. The driver maps each visit's cache slot back to its physical layer. The last
+  pass exports the residual stream and block inputs needed by the suffix. Prelude and suffix layers can run in
+  individual cuts. Cache slots follow the placement of their physical weights, so `-ts` splits the physical layers.
+  See [The pipeline](pipeline.md) for reference capture and the second pass over core writers.
 - **Attention residuals over blocks (Inkling 2).** A layer reads a learned mix of the inputs of the block starts
   (layers $`0, b, 2b, \dots`$, $`b`$ = `attn_res_block_size`) and of its own stream. The state between layers is therefore
   the stream plus those inputs: the driver keeps the streams entering the block starts and the cut graph takes them in

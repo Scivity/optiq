@@ -15,7 +15,8 @@
   vector instead of 256 rows of $`G`$.
 - **Host.** Every worker thread has its own default stream (`--default-stream per-thread`), cuBLAS handle and cached
   device state; memory comes from the stream-ordered pool (`cudaMallocAsync`, no device-wide synchronisation on
-  free). Four workers per device prepare starting points ahead of the admitted GPU search workspace.
+  free). The expert path defaults to four workers per device. The output-group path admits concurrent shards according
+  to the available host and device memory.
   The gate and up tensors of one expert share one upload of $`A`$ and one Gram matrix.
 - **MoE group stages** give every GPU its share of the rows of the group (equal, or in proportion to the memory that fits; when it
   does not fit, more shards run one after another), so the input rows of an expert cross the PCIe bus once per pass: two
@@ -32,15 +33,13 @@
 
 ## Memory and transfers
 
-- **Budget.** The dumps of a stage and the carried streams live in RAM blocks counted against `OPTIQ_RAM_MB` (default 75% of
-  what is available at the start: `MemAvailable`, and the room under the memory limit of the cgroup if there is one); what does
-  not fit goes to an unlinked scratch file mapping (`OPTIQ_OFFLOAD_DIR`, the space is reserved up front, so a full disk is an
-  error and not a later fault). A freed block of 256 MiB or more is kept for the next buffer of about its size, so a stage does
-  not page-fault 50 GiB again. A pooled block is unpinned and marked `MADV_FREE`: it comes back with its pages when nobody wants
-  the memory, and the kernel takes them for the page cache when somebody does (the table of the PLE layer is read through it);
-  it is given back to the system when a claim needs the room.
-- **Reserve.** The budget counts the dumps and the streams; a run also has pinned buffers, the arrays of the MoE stages, the
-  host vectors of the engine and the retention of the allocator. When the memory that is really available falls below a
+- **Budget.** The RAM budget `OPTIQ_RAM_MB` covers stage dumps, carried streams and pinned staging for the lifetime of
+  its cached buffers. It defaults to 75% of the memory available at startup, subject to cgroup headroom. Eligible
+  buffers that cannot fit use unlinked scratch mappings in `OPTIQ_OFFLOAD_DIR`. File space is reserved up front.
+  Large freed blocks can be pooled and their full payload pages discarded with `MADV_DONTNEED`.
+- **Layer weights.** By default, layer weights stay on the host until the current graph needs them on a GPU. The cut
+  also limits which layers allocate KV and recurrent state. Set `OPTIQ_RESIDENT=0` to use the usual llama placement.
+- **Reserve.** When the memory that is really available falls below a
   reserve (`OPTIQ_RAM_RESERVE_MB`, default the larger of 8 GiB and a twelfth of the memory) the kernel evicts the code and the
   libraries of the process and everything stops, and a hypervisor or a container kills what exceeds its limit, so the reserve is
   never handed out, and the process as a whole stays under a ceiling (`OPTIQ_RAM_CEILING_MB`, default 80% of the memory the
@@ -59,10 +58,9 @@
   anonymous memory, the budget and its pooled part, what malloc holds and what it keeps free, what is available.
 - **Carried stream.** In the pass that makes the stream of the next layer, a sequence of the stream that enters is freed as soon as
   its batch has been decoded, so the two streams are not both resident.
-- **Sizing.** A token costs 4 x channels bytes in the carried stream and as much in the dump of a stage: 32 KiB each at a
-  width of 8192 (the hyper-connection stages of `qwen4exp`). Both have to be resident for a layer to run at the speed of RAM,
-  which is about 1.1 M tokens on 110 GB. Beyond that the dump becomes a file mapping, which cannot be pinned and is read at
-  the speed of the disk (the first stage of a layer is then many times slower than with the dump in RAM).
+- **Sizing.** At width 8192, an FP32 carried stream uses 32 KiB per token and a single BF16 activation row uses
+  16 KiB. Dense search inputs are normally narrowed after reference pairing and widened on the GPU. Use
+  `OPTIQ_A16=0` to keep those inputs in FP32.
 - **Capture.** The decoder copies a tensor into one of two pinned buffers and goes on; a writer thread moves it into the
   dump through a pool of copy workers (`OPTIQ_COPY_THREADS`), and the carried stream of the next batch is prepared on another
   thread while the GPU decodes. Only the decoder touches the llama context, and every accepted write is drained before the
@@ -76,6 +74,5 @@
   thread live between calls (`cudaHostAlloc` and `cudaFree` synchronise the whole device); every temporary is released on
   the error paths. The engine takes one search workspace per GPU at a time, from what the GPU has free at that moment; a call
   that fails for want of device memory (it can be gone between the measurement and the request) is run again with half of the
-  workspace, up to three times, which streams the matrix in tiles and batches the output rows finer. A member of an output group
-  is not repeated, it has changed the error of the group by then; the buffer of the group is allocated again after the pool has
-  been given back.
+  workspace, up to three times, which streams the matrix in tiles and batches the output rows finer. A group member
+  can be retried if it has left the group error untouched or if its previous contribution was restored.
