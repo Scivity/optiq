@@ -32,9 +32,24 @@ static std::vector<float> error(const std::vector<uint8_t> & q, const std::vecto
 }
 
 static void gemm_test(std::mt19937 & rng) {
-    const int n = 33, R = 5, T = 19871;
+    const int n = 33, R = 5, T = 30000;                            // the sample set is larger than the pinned slots: it is what gets evicted
     std::normal_distribution<float> normal(0, 0.2f);
+    // fill the budget up to the room the pinned slots of the streamed path need (two tiles of OPTIQ_TILE_MB plus the
+    // widened tile): the sample set then cannot stay in RAM and is evicted to a scratch file, which the streamed path
+    // reads tile by tile while the pinned slots take what the fillers left
+    std::vector<optiq_buffer<float>> fillers;
+    // the pinned slots of the streamed path (two 1 MiB tiles and the widened tile) must still fit after the fill: the
+    // budget is filled up to that room, and the sample set, larger than the room, is what goes to the file
+    const size_t pinned_room = size_t(3) << 20;
+    while (optiq_storage_detail::ram_limit() - optiq_storage_detail::ram_used().load() > pinned_room) {
+        optiq_buffer<float> f(size_t(1) << 18, 1.0f);               // 1 MiB
+        check(!f.file_backed(), "a filler went to a file before the budget was full");
+        fillers.push_back(std::move(f));
+    }
+    printf("gemm_test: fillers %zu, used %zu MiB of %zu MiB, sample set %zu MiB\n", fillers.size(), optiq_storage_detail::ram_used().load() >> 20,
+           optiq_storage_detail::ram_limit() >> 20, size_t(T) * n * sizeof(float) >> 20);
     optiq_buffer<float> A(size_t(T) * n);
+    check(A.file_backed(), "the sample set should be file backed once the budget is full");
     std::vector<float> E(R * n), c(T), D(size_t(R) * T);
     for (auto & v : A) v = normal(rng);
     for (auto & v : E) v = normal(rng);
@@ -46,7 +61,8 @@ static void gemm_test(std::mt19937 & rng) {
         worst = std::max(worst, std::fabs(D[size_t(r) * T + t] - d * c[t]));
     }
     check(worst < 2e-6, "streamed GEMM differs from CPU reference");
-    printf("GEMM: nonaligned width, three tiles, partial last tile, weights; max error %.3g\n", worst);
+    for (const auto & f : fillers) check(!f.file_backed() && f[123] == 1.0f, "an earlier RAM buffer was disturbed by the eviction");
+    printf("GEMM: nonaligned width, three tiles, partial last tile, weights; sample set evicted to a file at a full budget; max error %.3g\n", worst);
 }
 
 // J measures local error on Aq against RMS(c W Av): changing Aq must not rescale
@@ -558,7 +574,9 @@ static void failure_cleanup_test() {
 
 int main() {
     try {
-        setenv("OPTIQ_TILE_MB", "1", 1); setenv("OPTIQ_RAM_MB", "0", 1); setenv("OPTIQ_CHECK", "1", 1);
+        // a budget that holds the pinned slots of the streamed path (two tiles of OPTIQ_TILE_MB) but not the activations:
+        // the sample set goes to a scratch file and is streamed from there, which is what the budget is for
+        setenv("OPTIQ_TILE_MB", "1", 1); setenv("OPTIQ_RAM_MB", "32", 1); setenv("OPTIQ_CHECK", "1", 1);
         std::mt19937 rng(1259);
         gemm_test(rng);
         pull_threshold_test();

@@ -6,6 +6,15 @@
 extern "C" {
 #endif
 
+// Borrowed immutable row source. Logical rows are in token order; only
+// width floats are stored per row, the remaining channels are zero.
+typedef struct {
+    const void * context;
+    const float * (*row)(const void *, int64_t);
+    int width;
+    int64_t (*span)(const void *, int64_t, int64_t); // consecutive physical rows, bounded by a segment
+} optiq_activation_source;
+
 // the error of an output group (the MoE output: all experts and the shared expert) kept on the device, [R][TA]:
 // D contains member quantization errors and, with a reference, upstream/routing
 // drift plus the residual correction. The engine removes only the current
@@ -19,6 +28,9 @@ int optiq_group_add(optiq_group * g, const float * A, int64_t T, int n, const fl
 // first_rows[nfirst] are sorted local row indices into A (BOS positions of this member).
 int optiq_group_add_start(optiq_group * g, const float * A, int64_t T, int n, const float * E, int64_t R, const float * c,
                           const int32_t * tok, const float * W, const int64_t * first_rows, int64_t nfirst);
+int optiq_group_add_source(optiq_group * g, const float * A, const optiq_activation_source * source, const uint16_t * A16,
+    int64_t T, int n, const float * E, int64_t R, const float * c, const int32_t * tok,
+    float alpha, const float * W, const int64_t * first_rows, int64_t nfirst);
 // Clears the first position of each sequence after the vanilla row statistics have been computed.
 int optiq_group_clear_first(optiq_group * g, int seq);
 // adds to the group the distance of the stream from the vanilla one where the group writes into it: S [TA][ld] bf16, the group rows are the channels
@@ -37,6 +49,7 @@ typedef struct {
     int64_t       nrow;
     int           n;
     const float * A;          // [T][n] the real inputs of the slice
+    const uint16_t * A16;     // or the same in bf16 (A NULL): it crosses the bus at half the size and is widened on the device
     const uint16_t * Ad;      // [T][n] BF16(Aq-Av), subtracted in FP32 before compression; NULL without reference.
                               // Dense J uses c Aq e; only kappa2 includes the clipped pull c W Ad + S.
                               // NULL in group mode: the group buffer already contains the reference correction.
@@ -58,6 +71,7 @@ typedef struct {
     int           n_starts;
     int           device;
     int           type;       // OQ_* identifier from optiq-fmt.h (0 defaults to Q4_K)
+    const optiq_activation_source * source; // optional segmented A instead of A
     uint64_t      share_id;   // != 0: A, c, T and n are unchanged for this id. Reuse the Gram matrix and, on the
                               // resident path, the device copy of A (gate and up of one expert).
 } optiq_slice;
@@ -90,7 +104,7 @@ void optiq_engine_trim(void);
 int optiq_device_count(void);
 
 // Admission limit for a single group shard (two output buffers plus engine workspace).
-int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows);
+int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows, int workers, int width, int64_t member_tokens);
 
 // D [R][T] = c o (E A') on the GPU
 int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, float * D, int device);

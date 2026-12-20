@@ -1,6 +1,7 @@
 #pragma once
 
 #include "optiq-copy.h"
+#include "optiq-storage.h"
 #include <cuda_runtime.h>
 #include <array>
 #include <cstdio>
@@ -57,7 +58,13 @@ public:
         ready.notify_all();
         if (writer.joinable()) writer.join();
         // All reads were synchronous and all accepted writes have joined.
-        for (auto & s : slots) if (s.host) cudaFreeHost(s.host);
+        for (auto & s : slots) release(s);
+    }
+    // the pinned slots are charged to the RAM budget for as long as they are held, like the engine's staging tiles
+    static void release(slot & s) {
+        if (!s.host) return;
+        if (cudaFreeHost(s.host) == cudaSuccess) optiq_storage_detail::unclaim(s.capacity);
+        s.host = nullptr; s.capacity = 0;
     }
     template<class Read, class Write> void snapshot(size_t bytes, Read && read, Write && write) {
         std::function<void(const void *)> task(std::forward<Write>(write));
@@ -74,10 +81,13 @@ public:
         auto & s = slots[index];
         try {
             if (bytes > s.capacity) {
+                release(s);
+                if (!optiq_storage_detail::claim_evicting(bytes))
+                    throw std::runtime_error("capture pinned allocation: " + std::to_string(bytes >> 20) + " MiB over the RAM budget");
                 void * next = nullptr;
                 const auto rc = cudaHostAlloc(&next, bytes, cudaHostAllocPortable);
+                optiq_storage_detail::finish_claim(bytes, rc == cudaSuccess);
                 if (rc != cudaSuccess) throw std::runtime_error(std::string("capture pinned allocation: ") + cudaGetErrorString(rc));
-                if (s.host) cudaFreeHost(s.host);
                 s.host = next; s.capacity = bytes;
             }
             read(s.host); // must complete before the graph can reuse the GPU tensor

@@ -61,6 +61,16 @@ struct optiq_arch {
     std::vector<std::string> preserve_weights; // lookup/control tensors consumed outside matmul: retain their native representation
     bool residual_scaled = false;        // writer output is multiplied by hparams.f_residual_scale before residual addition
     bool ffn_at_entry = false;           // one-block layers: MoE/FFN writes directly into the layer input
+    // writers whose output reaches the residual through a causal convolution with a residual tap, y = (x + conv(h, x)) / sqrt(K + 1):
+    // the writer basename and the tensor basename of the taps (native width, preserved). The distance of the stream is
+    // folded into the writer's units with the diagonal of H^T H (optiq_conv::causal_writer)
+    std::vector<std::pair<std::string, std::string>> writer_conv;
+    // graph node (<name>-<L>) of the additive base the attention output is written onto, when that is not the stream that
+    // enters the layer (inkling2: the stream before its depth mix and loop controls). Its distance from the vanilla stream is
+    // what the attention writer takes back (in a looped core, where the writer is fitted on its inputs summed over the
+    // visits, the distance at the last visit); a layer without the node writes onto nothing (a block start) and takes back
+    // nothing. Empty: the attention writer takes back the distance the layer entered with
+    std::string entry_node;
 };
 
 const optiq_arch * optiq_arch_find(const std::string & name);

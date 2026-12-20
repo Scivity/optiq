@@ -37,9 +37,27 @@ inline void append(optiq_dump & ref, const optiq_dump * quant, const float * val
     if (ref.delta_only && !paired) throw std::runtime_error("incomplete delta-only reference pairing");
     uint16_t * out = nullptr;
     if (!ref.delta_only) {
+        if (ref.segmented_reference) {
+            if (ref.C <= 0 || offset != ref.reference_values || offset % ref.C || count % ref.C || size_t(ref.C) > SIZE_MAX / ref.reference_segment_rows)
+                throw std::length_error("segmented reference geometry");
+            const size_t block = ref.reference_segment_rows * size_t(ref.C);
+            const size_t end = offset + count;
+            while (ref.reference_segments.size() < end / block + (end % block != 0)) {
+                ref.reference_segments.emplace_back();
+                ref.reference_segments.back().resize_uninitialized(block);
+            }
+            for (size_t i = 0; i < count;) {
+                const size_t pos = offset + i, len = std::min(count - i, block - pos % block);
+                uint16_t * dst = ref.reference_segments[pos / block].data() + pos % block;
+                parallel(len, [&](size_t b, size_t e) { for (size_t j = b; j < e; ++j) dst[j] = bf16(values[i+j]); });
+                i += len;
+            }
+            ref.reference_values = end;
+        } else {
         ref.Xh.reserve(reserve);
         ref.Xh.resize_uninitialized(offset + count);
         out = ref.Xh.data() + offset;
+        }
     }
     uint16_t * delta = nullptr;
     const float * q = nullptr;

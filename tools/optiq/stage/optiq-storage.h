@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -158,6 +159,7 @@ inline size_t default_ram_limit() {
     const size_t a = optiq_mem::available();
     return a ? a / 100 * 75 : size_t(1024) << 20;
 }
+inline std::atomic<bool> & require_ram() { static std::atomic<bool> v{false}; return v; }
 inline std::atomic<size_t> & ram_used() { static std::atomic<size_t> n{0}; return n; }
 inline size_t ram_limit() {
     static const size_t n = [] {
@@ -170,23 +172,93 @@ inline size_t ram_limit() {
     }();
     return n;
 }
-inline bool claim(size_t n) {
-    if (n >= (size_t(1) << 20)) {
-        if (optiq_mem::available() < optiq_mem::reserve() + n) return false;                              // the reserve is not handed out
-        if (std::max(optiq_mem::process_rss(), ram_used().load()) + n > optiq_mem::ceiling()) return false; // nor the ceiling
+// Serialize admission for both ordinary and CUDA pinned allocations. Account for
+// claims made since the OS sample, including allocations still in flight at refresh.
+struct ram_admission {
+    std::mutex mutex;
+    size_t pending = 0, growth = 0, rss = 0, available = 0;
+    std::map<void *, size_t> ordinary;
+    long long stamp = 0;
+};
+inline ram_admission & admission() { static ram_admission a; return a; }
+// Count only pages not resident at the sample. Partial allocator pages are
+// conservatively charged in full; mincore does not touch the payload.
+inline size_t nonresident_bytes(void * p, size_t n) {
+    static const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const size_t prefix = std::min(n, (page - addr % page) % page);
+    const size_t pages = (n - prefix) / page;
+    size_t missing = n - pages * page;
+    unsigned char vec[4096];
+    for (size_t i = 0; i < pages;) {
+        const size_t count = std::min(pages - i, sizeof(vec));
+        if (mincore(reinterpret_cast<void *>(addr + prefix + i * page), count * page, vec))
+            return n;
+        for (size_t j = 0; j < count; ++j)
+            if (!(vec[j] & 1)) missing += page;
+        i += count;
     }
-    auto & used = ram_used();
-    size_t old = used.load();
-    do { if (old > ram_limit() || n > ram_limit() - old) return false; }
-    while (!used.compare_exchange_weak(old, old + n));
+    return missing;
+}
+// Caller holds admission().mutex. Both planning and claims use this budget.
+inline size_t incremental_room_locked(ram_admission & a) {
+    const size_t old = ram_used().load(), limit = ram_limit();
+    const auto now = optiq_mem::now_ms();
+    if (!a.stamp || now - a.stamp >= 100 || !optiq_mem::stamp().load() || !optiq_mem::rss_stamp().load()) {
+        // Sample residency before RSS: concurrent first touches can then
+        // overestimate, rather than disappear between the two samples.
+        a.growth = a.pending;
+        for (const auto & e : a.ordinary) a.growth += nonresident_bytes(e.first, e.second);
+        optiq_mem::invalidate();
+        a.rss = optiq_mem::process_rss();
+        a.available = optiq_mem::available();
+        a.stamp = now;
+    }
+    const size_t ceiling = optiq_mem::ceiling(), reserve = optiq_mem::reserve();
+    const auto remaining = [](size_t budget, size_t used) {
+        return budget > used ? budget - used : size_t(0);
+    };
+    return std::min({remaining(limit, old), remaining(ceiling, old),
+                     remaining(remaining(ceiling, a.rss), a.growth),
+                     remaining(remaining(a.available, reserve), a.growth)});
+}
+inline size_t incremental_room() {
+    auto & a = admission();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    return incremental_room_locked(a);
+}
+inline bool claim(size_t n) {
+    auto & a = admission();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    if (n > incremental_room_locked(a)) return false;
+    a.pending += n;
+    a.growth += n;
+    ram_used().fetch_add(n);
     return true;
+}
+inline void finish_claim(size_t n, bool success, void * ordinary = nullptr) {
+    auto & a = admission();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    if (success && ordinary) a.ordinary.emplace(ordinary, n);
+    a.pending -= n;
+    if (!success) {
+        a.growth -= n;
+        ram_used().fetch_sub(n);
+    }
+}
+inline void unclaim(size_t n) {
+    auto & a = admission();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    ram_used().fetch_sub(n);
+    // Refresh rather than subtracting from a sample that may predate this block.
+    a.stamp = 0;
 }
 // Called before a RAM block goes back to the system or to the pool: the driver registration of its pages has to end first.
 inline void (*before_free)(void *, size_t) = nullptr;
 // Big RAM blocks are kept for the next buffer of about their size instead of going back to the system: a fresh block is
-// page-faulted on first touch, and the dump of every stage is 10-70 GiB. A pooled block is unpinned and marked MADV_FREE: the
+// page-faulted on first touch, and the dump of every stage is 10-70 GiB. A pooled block is unpinned and discarded with MADV_DONTNEED: the
 // kernel may take its pages back when the memory is wanted (the page cache of the table of the PLE layer was starved by
-// pooled blocks that could not be reclaimed), and when nobody wants it the block comes back with its pages mapped. Its
+// pooled blocks that could not be reclaimed), and when nobody wants it the block comes back with its address range mapped. Its
 // content is garbage either way. It still counts against the budget; it is given back when a claim needs the room (and
 // only if that makes the claim succeed).
 struct pooled { void * p; size_t bytes; };
@@ -196,8 +268,12 @@ inline std::atomic<size_t> & pool_bytes() { static std::atomic<size_t> n{0}; ret
 constexpr size_t pool_min = size_t(256) << 20;
 inline void release_ram(void * p, size_t bytes) {
     if (before_free) before_free(p, bytes);
+    auto & a = admission();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    a.ordinary.erase(p);
     std::free(p);
     ram_used().fetch_sub(bytes);
+    a.stamp = 0;
 }
 inline void trim_pool() {
     std::lock_guard<std::mutex> lock(pool_mutex());
@@ -246,14 +322,24 @@ struct block {
     size_t bytes = 0;
     int fd = -1;
     bool mapped = false;
+    bool trimmed = false;
+    size_t tail_charge = 0;
     ~block() {
         if (mapped) { if (p) munmap(p, bytes); }
         else if (p) {
-            if (bytes >= pool_min) {
+            if (!trimmed && bytes >= pool_min) {
                 try {
                     if (before_free) before_free(p, bytes);       // pinned pages cannot be reclaimed
-#ifdef MADV_FREE
-                    madvise(p, bytes, MADV_FREE);
+#ifdef MADV_DONTNEED
+                    // Discard only complete payload pages, never allocator metadata.
+                    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+                    const size_t prefix = (page - reinterpret_cast<uintptr_t>(p) % page) % page;
+                    if (bytes > prefix && (bytes - prefix) / page) {
+                        auto & a = admission();
+                        std::lock_guard<std::mutex> lock(a.mutex);
+                        madvise(static_cast<char *>(p) + prefix, (bytes - prefix) / page * page, MADV_DONTNEED);
+                        a.stamp = 0;
+                    }
 #endif
                     std::lock_guard<std::mutex> lock(pool_mutex());
                     pool_list().push_back({p, bytes});
@@ -261,9 +347,37 @@ struct block {
                     p = nullptr;
                 } catch (...) {}
             }
-            if (p) release_ram(p, bytes);
+            if (p) release_ram(p, bytes + tail_charge);
         }
         if (fd >= 0) close(fd);
+    }
+    // Retire complete unused tail pages without allocating a second payload.
+    // malloc still owns the virtual range; a trimmed block must never enter the pool.
+    void trim_tail(size_t keep) {
+        if (keep >= bytes) return;
+        const size_t page = size_t(sysconf(_SC_PAGESIZE));
+        const size_t pad = (page - (reinterpret_cast<uintptr_t>(p) + keep) % page) % page;
+        if (pad >= bytes - keep) return;
+        const size_t retained = keep + pad;
+        if (mapped) {
+            if (munmap(static_cast<char *>(p) + retained, bytes - retained) == 0) bytes = retained;
+            return;
+        }
+        const size_t discard = (bytes - retained) / page * page;
+        if (!discard) return;
+        if (before_free) before_free(p, bytes);
+        auto & a = admission();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        if (madvise(static_cast<char *>(p) + retained, discard, MADV_DONTNEED) != 0) return;
+        tail_charge += bytes - retained - discard;
+        const size_t released = discard;
+        auto it = a.ordinary.find(p);
+        if (it == a.ordinary.end()) std::terminate();
+        bytes = retained;
+        it->second = retained;
+        ram_used().fetch_sub(released);
+        trimmed = true;
+        a.stamp = 0;
     }
     explicit block(size_t n, bool file = false) : bytes(n) {
         if (!file) {
@@ -271,11 +385,13 @@ struct block {
             if (void * q = take_pooled(n, pooled_bytes)) { p = q; bytes = pooled_bytes; return; }
             if (claim_evicting(n)) {
                 p = alloc_ram(n);
+                try { finish_claim(n, p != nullptr, p); }
+                catch (...) { std::free(p); p = nullptr; finish_claim(n, false); throw; }
                 if (p) return;
-                ram_used().fetch_sub(n);
                 throw std::bad_alloc();
             }
         }
+        if (require_ram().load()) throw std::runtime_error("looped OptiQ: RAM budget exhausted; refusing scratch-file offload");
         const char * env = std::getenv("OPTIQ_OFFLOAD_DIR");
         const auto dir = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path();
         std::filesystem::create_directories(dir);
@@ -482,6 +598,11 @@ public:
     void resize(size_t n, T value = T{}) {
         const size_t old = len; resize_uninitialized(n);
         if (n > old) std::fill(data() + old, data() + n, value);
+    }
+    void trim_tail(size_t n) {
+        if (n > len || !b || !b.unique()) throw std::logic_error("OptiQ trim requires unique backing");
+        b->trim_tail(n * sizeof(T));
+        len = n;
     }
     void clear() { b.reset(); len = 0; }
     void assign(size_t n, T value) { clear(); resize(n, value); }

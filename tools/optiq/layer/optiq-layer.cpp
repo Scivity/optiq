@@ -1237,6 +1237,15 @@ static int main_impl(int argc, char ** argv) {
                     Dv.mem["stream_drift"] = dd;
                 }
             }
+            // the inputs of the weights go to the search in bf16 (OPTIQ_A16=0: fp32): their distance from the vanilla inputs was
+            // taken in fp32 above, and what the rounding moves is the error of a tensor by 2^-9 of itself, far below the noise of the
+            // sample (the kernels of the model read the inputs no finer). Half the memory, half the bus, half the resident inputs
+            static const bool a16 = !(getenv("OPTIQ_A16") && !strcmp(getenv("OPTIQ_A16"), "0"));
+            if (a16 && quantize) for (auto & kv : D.mem) {          // (the analysis mode writes the fp32 captures as they are)
+                const size_t k = kv.first.size();
+                if (kv.second && !kv.second->half && k > 7 && kv.first.compare(k - 7, 7, ".weight") == 0)
+                    kv.second->compress([](size_t count, auto && fn) { par_range(count, fn); });
+            }
             if (A->residual_scaled && hp.f_residual_scale != 0 && hp.f_residual_scale != 1) {
                 for (const auto & w : present) {
                     if (sd.group || std::find(A->attention_writers.begin(), A->attention_writers.end(), w) != A->attention_writers.end() ||
@@ -1434,6 +1443,7 @@ int main(int argc, char ** argv) {
     try { result = main_impl(argc, argv); }
     catch (const std::exception & e) { LOG_ERR("optiq-layer: %s\n", e.what()); }
     catch (...) { LOG_ERR("optiq-layer: unknown failure\n"); }
+    optiq_prefetch_clear();
     llama_backend_free();
     return result;
 }

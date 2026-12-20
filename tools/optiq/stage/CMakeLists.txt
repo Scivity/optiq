@@ -81,6 +81,7 @@ if (LLAMA_OPTIQ_TESTS)
     foreach(name reference drift capture-layout storage copy fmt hc-graph)
         add_test(NAME optiq-${name} COMMAND optiq-${name}-test)
     endforeach()
+    add_test(NAME optiq-storage-ram-only COMMAND optiq-storage-test ram-only)   # a looped sweep never spills to a scratch file
     if (GGML_CUDA)
         add_test(NAME optiq-engine COMMAND optiq-engine-test)
         add_test(NAME optiq-capture COMMAND optiq-capture-test)

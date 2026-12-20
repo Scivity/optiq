@@ -180,6 +180,25 @@ public:
 // Pinned and device tile slots, kept per thread between calls. cudaHostAlloc / cudaFreeHost / cudaFree synchronize the whole
 // device, so allocating them for every call (thousands of members in a MoE stage) stalled the other workers of the GPU.
 // A thread holds at most one set; optiq_engine_release() (every worker calls it before it ends) gives it back.
+// Charge pinned staging to the same RAM budget for its entire cached lifetime.
+static inline cudaError_t oq_host_alloc(float ** p, size_t bytes) {
+    if (!optiq_storage_detail::claim_evicting(bytes)) return cudaErrorMemoryAllocation;
+    const auto rc = cudaHostAlloc(reinterpret_cast<void **>(p), bytes, cudaHostAllocDefault);
+    optiq_storage_detail::finish_claim(bytes, rc == cudaSuccess);
+    return rc;
+}
+static inline void oq_host_free(float * p, size_t bytes) {
+    // CUDA may report an earlier asynchronous error here. Whether the block was freed is then not known: it is neither
+    // retried nor given back to the RAM accounting (a leak is counted, never a double use), and the run goes on, so the
+    // error that caused it reaches the caller instead of a terminate from a destructor
+    const cudaError_t e = cudaFreeHost(p);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "optiq-engine: cudaFreeHost of %zu MiB failed (%s): the block stays charged to the RAM budget\n",
+                bytes >> 20, cudaGetErrorString(e));
+        return;
+    }
+    optiq_storage_detail::unclaim(bytes);
+}
 struct oq_tile_set {
     int device = -1;
     size_t capacity = 0;
@@ -193,7 +212,7 @@ struct oq_tile_set {
         int original = 0; cudaGetDevice(&original); cudaSetDevice(device);
         for (int i = 0; i < 2; ++i) {
             if (dev[i]) cudaFree(dev[i]);
-            if (host[i]) cudaFreeHost(host[i]);
+            if (host[i]) oq_host_free(host[i], capacity);
             if (ready[i]) cudaEventDestroy(ready[i]);
             if (consumed[i]) cudaEventDestroy(consumed[i]);
         }
@@ -224,6 +243,7 @@ class oq_activation_tiles {
     slot slots[2];
     cudaStream_t copy = nullptr;
     const float * source = nullptr;
+    const optiq_activation_source * segmented = nullptr;
     int width = 0, device = 0;
     int64_t count = 0, tile = 0;
     uint64_t transferred = 0, passes = 0;
@@ -237,7 +257,7 @@ public:
     oq_activation_tiles(const oq_activation_tiles &) = delete;
     oq_activation_tiles & operator=(const oq_activation_tiles &) = delete;
     ~oq_activation_tiles() {
-        if (!source) return;
+        if (!source && !segmented) return;
         int original = 0; cudaGetDevice(&original); cudaSetDevice(device);
         const auto drain_start = std::chrono::steady_clock::now();
         // Finish both queues before freeing pinned memory or destroying events.
@@ -258,7 +278,7 @@ public:
         } else {
             for (auto & s : slots) {
                 if (s.device) cudaFree(s.device);
-                if (s.host) cudaFreeHost(s.host);
+                if (s.host) oq_host_free(s.host, slot_bytes);
                 if (s.ready) cudaEventDestroy(s.ready);
                 if (s.consumed) cudaEventDestroy(s.consumed);
             }
@@ -277,7 +297,7 @@ public:
         slot_bytes = size;
         auto e = cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking); if (e != cudaSuccess) return e;
         for (auto & s : slots) {
-            e = cudaHostAlloc((void **) &s.host, size, cudaHostAllocDefault); if (e != cudaSuccess) return e;
+            e = oq_host_alloc(&s.host, size); if (e != cudaSuccess) return e;
             e = cudaMalloc((void **) &s.device, size); if (e != cudaSuccess) return e;
             e = cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming); if (e != cudaSuccess) return e;
             e = cudaEventCreateWithFlags(&s.consumed, cudaEventDisableTiming); if (e != cudaSuccess) return e;
@@ -285,9 +305,10 @@ public:
         return cudaMalloc((void **) &wide, size_t(tile) * n * sizeof(float));
     }
     // direct: `a` is registered with the driver (oq_pinned_range); its tiles go to the device without a staging copy
-    cudaError_t init(const float * a, int64_t T, int n, size_t bytes, bool read_in_place = false) {
-        if (source || !a || T <= 0 || n <= 0 || !bytes) return cudaErrorInvalidValue;
-        source = a; count = T; width = n; cudaGetDevice(&device);
+    cudaError_t init(const float * a, int64_t T, int n, size_t bytes, bool read_in_place = false, const optiq_activation_source * rows = nullptr) {
+        if (source || segmented || (!a && !rows) || T <= 0 || n <= 0 || !bytes ||
+            (rows && (!rows->row || rows->width <= 0 || rows->width > n || read_in_place))) return cudaErrorInvalidValue;
+        segmented = rows; source = a; count = T; width = n; cudaGetDevice(&device);
         tile = std::min<int64_t>(T, std::min<int64_t>(INT_MAX, std::max<size_t>(1, bytes / (size_t(n) * sizeof(float)))));
         const size_t size = size_t(tile) * n * sizeof(float);
         slot_bytes = size;
@@ -304,7 +325,7 @@ public:
         if (!direct) c.release();
         auto e = cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking); if (e != cudaSuccess) return e;
         for (auto & s : slots) {
-            if (!direct) { e = cudaHostAlloc((void **) &s.host, size, cudaHostAllocDefault); if (e != cudaSuccess) return e; }
+            if (!direct) { e = oq_host_alloc(&s.host, size); if (e != cudaSuccess) return e; }
             e = cudaMalloc((void **) &s.device, size); if (e != cudaSuccess) return e;
             e = cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming); if (e != cudaSuccess) return e;
             e = cudaEventCreateWithFlags(&s.consumed, cudaEventDisableTiming); if (e != cudaSuccess) return e;
@@ -344,10 +365,24 @@ public:
             if (s.used && cudaEventSynchronize(s.consumed) != cudaSuccess) return -1;
             slot_wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
             const int64_t start = k * tile, size = std::min(tile, count - start);
-            const void * from = reinterpret_cast<const char *>(source) + size_t(start) * width * esz;
+            const void * from = segmented ? nullptr : reinterpret_cast<const char *>(source) + size_t(start) * width * esz;
             if (!direct) {
                 const auto copy_start = std::chrono::steady_clock::now();
-                optiq_parallel_copy(s.host, from, size_t(size) * width * esz);
+                if (segmented) {
+                    for (int64_t i = 0; i < size;) {
+                        const int64_t run = segmented->span ? segmented->span(segmented->context, start + i, size - i) : 1;
+                        if (run <= 0 || run > size - i) return -1;
+                        float * dst = s.host + size_t(i) * width;
+                        const float * src = segmented->row(segmented->context, start + i);
+                        if (segmented->width == width) {
+                            optiq_parallel_copy(dst, src, size_t(run) * width * sizeof(float));
+                        } else for (int64_t j = 0; j < run; ++j) {
+                            std::copy_n(src + size_t(j) * segmented->width, segmented->width, dst + size_t(j) * width);
+                            std::fill(dst + size_t(j) * width + segmented->width, dst + size_t(j+1) * width, 0.0f);
+                        }
+                        i += run;
+                    }
+                } else optiq_parallel_copy(s.host, from, size_t(size) * width * esz);
                 host_copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_start).count();
                 from = s.host;
             }

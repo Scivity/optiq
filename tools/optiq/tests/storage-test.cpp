@@ -12,6 +12,18 @@ static void check(bool ok, const char * message) {
 
 int main(int argc, char ** argv) {
     try {
+        if (argc > 1 && std::string(argv[1]) == "ram-only") {
+            setenv("OPTIQ_RAM_MB", "1", 1);
+            optiq_storage_detail::require_ram().store(true);
+            bool refused = false;
+            try { optiq_buffer<unsigned char> big(size_t(2) << 20); }
+            catch (const std::runtime_error & e) { refused = std::string(e.what()).find("refusing scratch-file offload") != std::string::npos; }
+            check(refused, "RAM-only allocation must fail before opening scratch storage");
+            check(optiq_storage_detail::ram_used() == 0, "failed allocation leaked RAM claim");
+            optiq_buffer<unsigned char> small(128, 7);
+            check(!small.file_backed() && small[127] == 7, "RAM-only small allocation failed");
+            return 0;
+        }
         const bool disk = argc > 1 && std::string(argv[1]) == "disk";
         const bool pool = argc > 1 && std::string(argv[1]) == "pool";    // a budget that holds big blocks: they are recycled
         const bool pressure = argc > 1 && std::string(argv[1]) == "pressure";   // a reserve that the machine cannot give

@@ -39,6 +39,7 @@
 #include <thread>
 #include <vector>
 #include <memory>
+#include <functional>
 #include "optiq-cuda-memory.cuh"
 #include "optiq-progress.h"
 
@@ -46,6 +47,7 @@
 // that a retry is allowed to take.
 static thread_local bool   oq_oom = false;
 static thread_local double oq_vram_scale = 1.0;
+static thread_local bool   oq_group_touched = false;   // a member of an output group has put its error into the group: it is not repeated
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { if (e_ == cudaErrorMemoryAllocation) oq_oom = true; fprintf(stderr, "optiq-engine %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); return -1; } } while (0)
 #define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { if (s_ == CUBLAS_STATUS_ALLOC_FAILED) oq_oom = true; fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__, __LINE__, (int) s_); return -1; } } while (0)
 #define DA(p, bytes) CK(dalloc(&(p), (size_t) (bytes)))
@@ -82,12 +84,14 @@ static cudaError_t dalloc(T ** p, size_t bytes) {
         const auto & scope = *oq_current_allocations;
         if (scope.external > scope.limit || scope.allocated > scope.limit - scope.external ||
             bytes > scope.limit - scope.external - scope.allocated) {
-            fprintf(stderr, "optiq-engine: workspace budget exceeded (request %zu MiB, live %zu MiB, limit %zu MiB)\n",
-                    bytes >> 20, (scope.allocated + scope.external) >> 20, scope.limit >> 20);
+            fprintf(stderr, "optiq-engine: workspace budget exceeded (request %zu MiB, live %zu MiB, external %zu MiB, limit %zu MiB)\n",
+                    bytes >> 20, (scope.allocated + scope.external) >> 20, scope.external >> 20, scope.limit >> 20);
+            if (getenv("OPTIQ_DEBUG_ALLOC")) for (const auto & e : scope.live) fprintf(stderr, "   live %zu MiB\n", e.bytes >> 20);
             return cudaErrorMemoryAllocation;
         }
     }
     const auto e = cudaMallocAsync((void **) p, bytes ? bytes : 1, cudaStreamPerThread);
+    if (getenv("OPTIQ_DEBUG_ALLOC") && bytes >= (size_t(16) << 20)) fprintf(stderr, "optiq-engine: alloc %zu MiB\n", bytes >> 20);
     if (e == cudaSuccess && oq_current_allocations) {
         int dev = 0; cudaGetDevice(&dev);
         try { oq_current_allocations->live.push_back({ *p, dev, bytes }); oq_current_allocations->allocated += bytes; }
@@ -119,6 +123,10 @@ static cublasHandle_t blas() {
     if (!h[dev]) {
         if (cublasCreate(&h[dev]) != CUBLAS_STATUS_SUCCESS) { h[dev] = nullptr; return nullptr; }
         cublasSetStream(h[dev], cudaStreamPerThread);
+        // OPTIQ_TF32=1: the fp32 GEMMs (the Gram matrix, D = E A', the pull) on the tensor cores of Ampere and later, with
+        // 10-bit mantissas in the products and fp32 sums. Off by default: it changes the rows, check it on the quality tool
+        static const bool tf32 = getenv("OPTIQ_TF32") && !strcmp(getenv("OPTIQ_TF32"), "1");
+        if (tf32) cublasSetMathMode(h[dev], CUBLAS_TF32_TENSOR_OP_MATH);
     }
     return h[dev];
 }
@@ -2353,14 +2361,21 @@ static size_t workspace_bytes(size_t reusable = 0, bool per_worker = true) {
     return std::min(available, oq_env_mb("OPTIQ_VRAM_MB", available));
 }
 
-extern "C" int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows) {
+extern "C" int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows, int workers, int width, int64_t member_tokens) {
     oq_device_guard lock(device);
-    if (tokens <= 0 || rows <= 0 || cudaSetDevice(device) != cudaSuccess) return 0;
-    // One error group is resident while the members go through the engine, which needs room of its own (a quarter of the
-    // budget, at least 2 GiB, at most half): the rows of this device that fit next to it
-    const size_t avail = workspace_bytes(0, false);      // the group rows of the whole device; the workers share the engine's room
-    const size_t reserve = std::min(avail / 2, std::max(avail / 4, size_t(2) << 30));
-    return std::min<int64_t>(rows, (avail - reserve) / (size_t(tokens) * sizeof(float)));
+    if (tokens <= 0 || rows <= 0 || workers <= 0 || width <= 0 || member_tokens <= 0 || cudaSetDevice(device) != cudaSuccess) return 0;
+    const size_t share = workspace_bytes(0, false) / size_t(workers);
+    const size_t tile = std::min(oq_env_mb("OPTIQ_TILE_MB", size_t(32) << 20), std::max<size_t>(size_t(width) * 4, share / 16));
+    const long double activation = (long double) member_tokens * width * 4;
+    const char * mode = getenv("OPTIQ_STREAM");
+    // Cover either automatic residency choice, including the two cached device tiles.
+    const long double inputs = mode && !strcmp(mode, "0") ? 2 * activation + tile :
+        mode && strcmp(mode, "0") ? 7.L * tile : std::max(7.L * tile, (long double) share / 2);
+    const long double fixed = (long double) width * width * 4 + inputs +
+        20.L * member_tokens + tokens + (size_t(32) << 20);
+    const long double per_row = 4.L * tokens + 64.L * width;
+    if (fixed + per_row > share) return 0;
+    return (int64_t) std::min<long double>(rows, (share - fixed) / per_row);
 }
 
 // The iterator yields c*A (or A without router weights), never a different sample set.
@@ -2479,8 +2494,9 @@ __global__ void k_group_first_inputs(const float * A, int n, int64_t tile_first,
 }
 
 static int group_add(optiq_group * g, const float * A, int64_t T, int n, const float * E, int64_t R, const float * c,
-                     const int32_t * tok, float alpha, const float * W, const int64_t * first_rows, int64_t nfirst) {
-    if (!g || !A || !E || R != g->R || T <= 0 || T > INT_MAX || n <= 0) return -2;
+                     const int32_t * tok, float alpha, const float * W, const int64_t * first_rows, int64_t nfirst, const optiq_activation_source * source = nullptr,
+                     const uint16_t * A16 = nullptr) {
+    if (!g || (!A && !source && !A16) || !E || R != g->R || T <= 0 || T > INT_MAX || n <= 0) return -2;
     if (nfirst < 0 || nfirst > T || (nfirst && (!W || !first_rows))) return -2;
     for (int64_t i = 0; i < nfirst; ++i)
         if (first_rows[i] < 0 || first_rows[i] >= T || (i && first_rows[i] <= first_rows[i - 1])) return -2;
@@ -2493,7 +2509,7 @@ static int group_add(optiq_group * g, const float * A, int64_t T, int n, const f
     const size_t tile_bytes = std::min(requested, std::max<size_t>(size_t(n) * 4, allocations.limit / 16));
     allocations.external = 2 * std::min(tile_bytes, size_t(T) * n * 4);
     oq_activation_tiles tiles;
-    CK(tiles.init(A, T, n, tile_bytes));
+    CK(A16 && !A && !source ? tiles.init16(A16, T, n, tile_bytes) : tiles.init(A, T, n, tile_bytes, false, source));
     const int64_t TC = tiles.capacity();
     const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, (size_t(32) << 20) / (size_t(TC) * 4)));
     float *dE, *dD, *dc = nullptr;
@@ -2544,6 +2560,12 @@ extern "C" int optiq_group_add(optiq_group * g, const float * A, int64_t T, int 
 extern "C" int optiq_group_add_start(optiq_group * g, const float * A, int64_t T, int n, const float * E, int64_t R, const float * c,
                                      const int32_t * tok, const float * W, const int64_t * first_rows, int64_t nfirst) {
     return group_add(g, A, T, n, E, R, c, tok, 1.0f, W, first_rows, nfirst);
+}
+
+extern "C" int optiq_group_add_source(optiq_group * g, const float * A, const optiq_activation_source * source, const uint16_t * A16,
+    int64_t T, int n, const float * E, int64_t R, const float * c, const int32_t * tok,
+    float alpha, const float * W, const int64_t * first_rows, int64_t nfirst) {
+    return group_add(g, A, T, n, E, R, c, tok, alpha, W, first_rows, nfirst, source, A16);
 }
 
 __global__ void k_group_clear_first(float * G, int64_t TA, int64_t total, int64_t first_count, int seq) {
@@ -2649,7 +2671,7 @@ extern "C" void optiq_engine_release(void) {
 }
 
 static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report * rep) {
-    if (!sl || !blocks || !rep || !sl->A || !sl->x || sl->n <= 0 || sl->T <= 0 || sl->nrow <= 0 || sl->nrow > INT_MAX || sl->T > INT_MAX) return -2;
+    if (!sl || !blocks || !rep || (!sl->A && !sl->A16 && !sl->source) || !sl->x || sl->n <= 0 || sl->T <= 0 || sl->nrow <= 0 || sl->nrow > INT_MAX || sl->T > INT_MAX) return -2;
     oq_device_guard lock(sl->device);
     oq_cuda_allocations allocations;
     struct shared_cleanup {
@@ -2696,11 +2718,16 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     const size_t delta_bytes = has_delta ? activation_bytes : 0;
     // Keep repeatedly-read inputs resident when A, A squared/scaled and a useful
     // output tile fit. Otherwise stream. Never choose residency from tile size alone.
+    // the types without a grid take the diagonal of the J Hessian from the squared inputs (dA2): one tile of them, made again for
+    // every batch of rows, resident A or not (a full copy of a resident A was not counted, and the rows of D take what the base
+    // leaves: a member whose A was between a sixth and a quarter of the budget ran out of room in the J tail)
+    const bool diag_j = !F.grid;
     const bool streamed = mode ? std::strcmp(mode, "0") != 0 : activation_bytes + delta_bytes > budget / 4;
     allocations.limit = budget;
     allocations.external = streamed ? (has_delta ? 4 : 2) * std::min(tile_bytes, activation_bytes) : 0;
     const size_t base_bytes = size_t(n) * n * 4 + nel * 64 +
                               (streamed ? tile_bytes * (has_delta ? 6 : 4) : activation_bytes * 2 + delta_bytes) +
+                              (diag_j ? std::min(tile_bytes, activation_bytes) : 0) +
                               size_t(T) * 16 + size_t(TO) + (size_t(32) << 20);
     if ((!mode || strcmp(mode, "0")) && (base_bytes > budget || size_t(T) * 4 > budget - base_bytes)) {
         fprintf(stderr, "optiq-engine: workspace budget insufficient: %zu MiB free for %lld rows x %d and %lld tokens\n", budget >> 20, (long long) R, n, (long long) T);
@@ -2708,11 +2735,11 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     }
     // a big A is read by the DMA engine in place: it is scanned many times, and the staging copy on the CPU was the slower half.
     // Declared before the tiles: they drain their copies when they go, and only then may the range be unregistered
-    oq_pinned_range pinned;
+    oq_pinned_range pinned, pinned_S;
     oq_activation_tiles tiles;
     std::unique_ptr<oq_activation_tiles> tiles_delta;
-    const bool in_place = streamed && activation_bytes >= (size_t(4) << 30) && !getenv("OPTIQ_NO_PIN") && pinned.acquire(sl->A, activation_bytes);
-    if (streamed) CK(tiles.init(sl->A, T, n, tile_bytes, in_place));
+    const bool in_place = sl->A && !sl->source && streamed && activation_bytes >= (size_t(4) << 30) && !getenv("OPTIQ_NO_PIN") && pinned.acquire(sl->A, activation_bytes);
+    if (streamed) CK(sl->A16 && !sl->A && !sl->source ? tiles.init16(sl->A16, T, n, tile_bytes) : tiles.init(sl->A, T, n, tile_bytes, in_place, sl->source));
     if (streamed && has_delta) {
         tiles_delta = std::make_unique<oq_activation_tiles>();
         CK(tiles_delta->init16(sl->Ad, T, n, tile_bytes));
@@ -2737,7 +2764,40 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     else {
         if (g_sh.dA || g_sh.dG) optiq_engine_release();
         CK(cudaSetDevice(sl->device));
-        if (!streamed) { DA(dA, size_t(T) * n * 4); CK(cudaMemcpy(dA, sl->A, size_t(T) * n * 4, cudaMemcpyHostToDevice)); }
+        if (!streamed) {
+            DA(dA, size_t(T) * n * 4);
+            if (sl->source) {
+                // Upload directly to resident device storage, without a host compaction.
+                const auto & src = *sl->source;
+                if (!src.row || src.width <= 0 || src.width > n) return -2;
+                if (src.width < n) CK(cudaMemsetAsync(dA, 0, activation_bytes, cudaStreamPerThread));
+                for (int64_t t = 0; t < T;) {
+                    const int64_t run = src.span ? src.span(src.context, t, T - t) : 1;
+                    if (run <= 0 || run > T - t) return -2;
+                    const float * from = src.row(src.context, t);
+                    if (src.width == n) {
+                        CK(cudaMemcpyAsync(dA + size_t(t) * n, from, size_t(run) * n * 4, cudaMemcpyHostToDevice, cudaStreamPerThread));
+                    } else {
+                        CK(cudaMemcpy2DAsync(dA + size_t(t) * n, size_t(n) * 4, from, size_t(src.width) * 4,
+                            size_t(src.width) * 4, run, cudaMemcpyHostToDevice, cudaStreamPerThread));
+                    }
+                    t += run;
+                }
+                CK(cudaStreamSynchronize(cudaStreamPerThread));
+            } else if (!sl->A) {
+                // bf16 inputs cross the bus at half the size and are widened on the device, a piece at a time (as the difference)
+                const size_t total = size_t(T) * n, piece = std::min<size_t>(total, size_t(8) << 20);
+                uint16_t * dpiece;
+                DA(dpiece, piece * 2);
+                for (size_t off = 0; off < total; off += piece) {
+                    const size_t m = std::min(piece, total - off);
+                    CK(cudaMemcpy(dpiece, sl->A16 + off, m * 2, cudaMemcpyHostToDevice));
+                    oq_k_bf16_to_f32<<<(unsigned) ((m + 255) / 256), 256>>>(dpiece, dA + off, (int64_t) m);
+                }
+                CK(cudaGetLastError());
+                dfree(dpiece);
+            } else CK(cudaMemcpy(dA, sl->A, size_t(T) * n * 4, cudaMemcpyHostToDevice));
+        }
         DA(dG, size_t(n) * n * 4);
     }
     if (has_delta && !streamed) {
@@ -2823,7 +2883,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             k_l1<<<nblk(count), 256>>>(a, count, n, dc ? dc + first : nullptr, dl1 + first);
             return 0;
         })) return -1;
-        std::vector<float> l1(size_t(T), 0.0f);
+        optiq_buffer<float> l1(size_t(T), 0.0f);
         CK(cudaMemcpy(l1.data(), dl1, size_t(T) * 4, cudaMemcpyDeviceToHost));
         double acc = 0; for (float v : l1) acc += double(v) * v;
         k_floor<<<nblk(R), 256>>>(dt, R, float(ldexp(1.0, -24) * sqrt(acc / double(T))));
@@ -2858,7 +2918,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         k_unpack<<<nblk(R * nb, 128), 128>>>(dB, F, R * nb, cur);
         if (getenv("OPTIQ_CHECK_START")) {          // the error of the unpacked start on the device against the weights rebuilt on the host
             k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
-            std::vector<float> e_dev(nel);
+            optiq_buffer<float> e_dev(nel);
             CK(cudaMemcpy(e_dev.data(), dE, nel * 4, cudaMemcpyDeviceToHost));
             double worst = 0, ref = 0;
             int64_t nbad = 0;
@@ -2893,13 +2953,28 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         }
         return 0;
     };
+    // The slice leaves the group before the search, and the search allocates more (the tail, the J moves). When one of those
+    // allocations fails for want of memory, the slice is put back from its start state (the same error, added with the opposite
+    // sign; (g - s) + s is g only up to the rounding of the fp32 adds, as after any member) before the buffers go, and the member is not "touched"
+    // any more: optiq_engine_run repeats it with a smaller workspace. Declared after the buffers it uses, so it runs before they are freed
+    struct group_undo {
+        std::function<int()> undo;
+        bool armed = false;
+        ~group_undo() {
+            if (!armed || !oq_oom) return;
+            if (undo() == 0) oq_group_touched = false;
+        }
+    } group_guard;
     if (grp) {
         DA(dtok, T * 4); DA(dinm, TO); DA(omaxp, R * 4); DA(omaxn, R * 4); DA(osq, R * 8); DA(dV, nel * 4);
         CK(cudaMemcpy(dtok, sl->tok, T * 4, cudaMemcpyHostToDevice));
         CK(cudaMemset(dinm, 0, TO));
         k_mark<<<nblk(T), 256>>>(dinm, dtok, T);
         if (unpack_start(0)) return -1;
+        oq_group_touched = true;                           // from here on the member is not repeated: the group changes
         if (group_add_state(-1.0f)) return -1;            // the slice leaves the group
+        group_guard.undo = [&]() -> int { if (unpack_start(0)) return -1; return group_add_state(1.0f); };
+        group_guard.armed = true;
         k_out_stats<256><<<(unsigned) R, 256>>>(Gd, TO, dinm, omaxp, omaxn, osq);
         // v = (c o A)' rest / TO, rest = what the group holds on the slice tokens
         const float a = 1.0f / (float) TO;
@@ -2913,12 +2988,16 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             })) return -1;
         }
         CK(cudaGetLastError());
-    } else if (has_delta) {
+    } else if (has_delta || sl->S) {
         // what the pull to the vanilla output needs (build_pull fills it: the linear term of kappa2, the sum of squares of the pull, the mask of the
         // tokens that are not pulled, and the counts for the log); dAc_own stays for it, the scaled copy of A that the weighted GEMMs read
         DA(dV, nel * 4); DA(dU2, (size_t) R * 8); DA(dCount, 4 * sizeof(unsigned long long));
         if (!sl->pull_head) DA(dMask, (size_t) RC * T);
         if (sl->S) DA(dS, size_t(16) << 20);             // one tile of the distance of the stream, read from the host as the rows of a chunk need it
+        // the distance is read again for every chunk of rows, twice a call, as strided rows: from pinned pages the DMA engine
+        // reads it directly (from pageable ones the driver stages every piece); a range another slice holds stays as it is
+        const size_t s_bytes = sl->S ? (size_t(T - 1) * sl->S_ld + R) * 2 : 0;
+        if (s_bytes >= (size_t(64) << 20) && !getenv("OPTIQ_NO_PIN")) pinned_S.acquire(sl->S, s_bytes);
         if (sl->first) { DA(dFirst, (size_t) T); CK(cudaMemcpy(dFirst, sl->first, (size_t) T, cudaMemcpyHostToDevice)); }
     }
 
@@ -3037,7 +3116,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     //  - its own error is still beyond t_r: the tail could not bring it inside, and the energy will not.
     // Both are the bound the search already has: no constant. The error of the state in dE is the one the second rule looks at
     auto build_pull = [&](bool after_tail) -> int {
-        if (!has_delta) return 0;
+        if (!has_delta && !sl->S) return 0;
         const float a = 1.0f / (float) TO;
         CK(cudaMemset(dCount, 0, 4 * sizeof(unsigned long long)));
         if (sl->pull_head > 0) {
@@ -3051,7 +3130,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                 mask = dMask;
             }
             CK(cudaMemset(dD, 0, (size_t) rc * T * 4));
-            if (add_offset(r0, rc, dD)) return -1;
+            if (has_delta && add_offset(r0, rc, dD)) return -1;
             if (dc) k_finish<<<nblk(rc * T), 256>>>(dD, T, rc, dc, nullptr, nullptr, 0, nullptr, 0);
             if (dS) {
                 const int64_t tt_max = std::max<int64_t>(1, std::min<int64_t>(T, (size_t(16) << 20) / ((size_t) rc * 2)));
@@ -3146,14 +3225,13 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     // OPTIQ_SEQ_SEARCH evaluates probes individually; otherwise a packet of probes shares a pass over A.
     const bool seq_search = getenv("OPTIQ_SEQ_SEARCH") != nullptr;
     const bool j_exact = getenv("OPTIQ_J_EXACT") != nullptr;
-    const bool need_diag_j = !F.grid;
+    const bool need_diag_j = diag_j;
     std::vector<uint8_t> j_retired(R, 0);                  // local to this call; a later expert sweep has a different rest
     auto restore_j = [&](const int * rows, int count) -> int {
         k_restore_j_rows<<<(unsigned) count, 256>>>(rows, n, nsb, F.grid, cur, best);
         CK(cudaGetLastError());
         return 0;
     };
-    bool a2_ready = false;                                 // A squared of a resident A does not change from one iteration to the next
     // Stop after OPTIQ_J_STALL iterations without a new minimum broken-row count (0 disables this limit).
     const int j_stall = getenv("OPTIQ_J_STALL") ? atoi(getenv("OPTIQ_J_STALL")) : 4;
     size_t best_count = SIZE_MAX;
@@ -3183,7 +3261,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             CK(cudaMemcpy(drows, brk.data(), brk.size() * 4, cudaMemcpyHostToDevice));
             uint8_t * dflag; DA(dflag, RC);
             std::vector<int> mine;
-            std::vector<uint8_t> fl(RC);
+            optiq_buffer<uint8_t> fl(RC);
             for (size_t b0 = 0; b0 < brk.size(); b0 += (size_t) RC) {
                 const int64_t bc = std::min<int64_t>(RC, (int64_t) (brk.size() - b0));
                 if (build_D(0, bc, drows + b0)) return -1;
@@ -3268,18 +3346,24 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             return 0;
         };
         DA(dW1, size_t(RC) * TC * 4); DA(dW2, size_t(RC) * TC * 4); DA(dlo, RC * sizeof(robj));
-        if (need_diag_j && !dA2) DA(dA2, size_t(TC) * n * 4);
+        // a resident A is cut into pieces of a tile for this pass: the squares are made one piece at a time
+        const int64_t j_tokens = std::max<int64_t>(1, std::min<int64_t>(T, int64_t(tile_bytes / (size_t(n) * 4))));
+        if (need_diag_j && !dA2) DA(dA2, size_t(streamed ? TC : j_tokens) * n * 4);
+        auto each_A_j = [&](auto && f) -> int {
+            if (streamed || !need_diag_j) return each_A(f);
+            for (int64_t off = 0; off < T; off += j_tokens) {
+                if (f(dA + size_t(off) * n, off, std::min(j_tokens, T - off))) return -1;
+            }
+            return 0;
+        };
         for (int b0 = 0; b0 < nr; b0 += (int) RC) {
             const int bc = int(std::min<int64_t>(RC, nr - b0));
             if (build_D(0, bc, drows + b0)) return -1;
             std::vector<robj> lo(bc);
             for (int k = 0; k < bc; ++k) lo[k] = hB[brk[b0 + k]];
             CK(cudaMemcpy(dlo, lo.data(), bc * sizeof(robj), cudaMemcpyHostToDevice));
-            if (each_A([&](const float * A, int64_t first, int64_t count) -> int {
-                if (need_diag_j) {
-                    if (streamed || !a2_ready) k_square<<<nblk(count * n), 256>>>(A, dA2, count * n);
-                    if (!streamed) a2_ready = true;
-                }
+            if (each_A_j([&](const float * A, int64_t first, int64_t count) -> int {
+                if (need_diag_j) k_square<<<nblk(count * n), 256>>>(A, dA2, count * n);
                 dim3 grid(unsigned(std::min<int64_t>((count + 255) / 256, 2048)), unsigned(bc));
                 k_tilt_weights<<<grid, 256>>>(dD, count, TO, dlo, dW1, dW2, T, first);
                 if (dc) {
@@ -3397,14 +3481,17 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             float thr_c[NCMAX + 1];
             thr_c[0] = 0.0f;
             for (int c = 0; c < NCMAX; ++c) thr_c[c + 1] = 1.0f - 0.5f * (1.0f - thr_c[c]);
-            const size_t e_cap = std::min<size_t>(size_t(512) << 20, budget / 8);
+            // the room that is left in the budget now, not a share of the whole of it: what the rows of D and the J buffers hold is live
+            const size_t live_now = allocations.external + allocations.allocated;
+            const size_t left_now = allocations.limit > live_now ? allocations.limit - live_now : 0;
+            const size_t e_cap = std::min<size_t>(size_t(512) << 20, left_now / 2);
             const int ncg = int(std::min<size_t>(6, std::max<size_t>(1, e_cap / (size_t(nr) * n * 4))));
             float * dEc = nullptr; int * dmapc = nullptr, * dactive = nullptr;
             DA(dEc, size_t(ncg) * nr * n * 4); DA(dmapc, size_t(ncg) * nr * 4);
             DA(dactive, size_t(nr) * 4);
             std::vector<int> active, mp(size_t(ncg) * nr);
             active.reserve(nr);
-            std::vector<robj> hOc(size_t(ncg) * nr);
+            optiq_buffer<robj> hOc(size_t(ncg) * nr);
             std::vector<int> chosen(nr, -1), keep;
             auto pending = [&]() { for (int k = 0; k < nr; ++k) if (chosen[k] < 0) return true; return false; };
             for (int c0 = 0; c0 < NCMAX && pending(); c0 += ncg) {
@@ -3490,7 +3577,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     auto t_p2 = clk();
 
     // The tail has been searched: the tokens it left beyond its bound leave the pull too, and the energy of every row is taken again with it
-    if (has_delta) {
+    if (has_delta || sl->S) {
         if (load_best()) return -1;
         k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
         if (build_pull(true)) return -1;
@@ -3679,6 +3766,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     k_pack<<<nblk(R * nb, 128), 128>>>(dB, F, R * nb, cur);
     CK(cudaMemcpy(blocks, dB, (size_t) R * nb * F.blk_bytes, cudaMemcpyDeviceToHost));
     if (grp) {
+        group_guard.armed = false;                        // from here the group is changed by the final state: no way back
         if (group_add_state(1.0f)) return -1;             // the slice goes back into the group
         if (getenv("OPTIQ_CHECK")) {
             // the group must hold exactly what the engine thinks the output is: kappa2 of the rows against the group
@@ -3725,10 +3813,12 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
 
 // The free memory of a device is measured before a call and can be gone by the time the call asks for it (another worker took
 // it, the driver keeps some). A call that fails for that reason runs again with half of the workspace, up to three times:
-// the matrix then streams in tiles and the output rows are batched finer, which is slower, but the run goes on. A member of an
-// output group is not repeated: it has changed the error of the group by then.
+// the matrix then streams in tiles and the output rows are batched finer, which is slower, but the run goes on.
+// A member of an output group is repeated only while it has not touched the group: the allocations are made before the
+// member's error goes into the group, and a failure there leaves the group as it was.
 extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_report * rep) {
-    const int attempts = sl && sl->group ? 1 : 4;
+    oq_group_touched = false;
+    const int attempts = sl && sl->group ? 3 : 4;
     const char * fake = getenv("OPTIQ_TEST_OOM_ATTEMPTS");      // tests: the first attempts fail as if the device had no memory
     const int fake_attempts = fake ? atoi(fake) : 0;
     double scale = 1.0;
@@ -3739,7 +3829,7 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         if (attempt < fake_attempts && attempts > 1) { oq_oom = true; rc = -1; }
         else rc = engine_run_once(sl, blocks, rep);
         oq_vram_scale = 1.0;
-        if (rc == 0 || !oq_oom || attempt + 1 == attempts) { oq_oom = false; return rc; }
+        if (rc == 0 || !oq_oom || attempt + 1 == attempts || (sl && sl->group && oq_group_touched)) { oq_oom = false; return rc; }
         scale *= 0.5;
         fprintf(stderr, "optiq-engine: out of device memory, again with %d%% of the workspace\n", int(scale * 100));
         optiq_engine_release();                          // the shared A of this thread
