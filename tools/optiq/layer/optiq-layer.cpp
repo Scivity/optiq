@@ -32,6 +32,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "optiq-stage.h"
+#include "imatrix-loader.h"
 #include "optiq-progress.h"
 #include "optiq-capture.h"
 #include "optiq-capture-layout.h"
@@ -490,7 +491,7 @@ static int main_impl(int argc, char ** argv) {
     int from = 0, to = -1, n_seqs = 0, n_chunks = 100, seed = 1, device = -1, par = 4;   // device -1: all devices
     bool quantize = true;
     bool vanilla_ref = true;       // fit every tensor also to the bf16 tensor on the stream the bf16 model would have (--ol-no-vanilla: as before)
-    std::string dir = "/dev/shm/ol", out = "rows", qtype_name = "q4_K", recipe_path, load_rows;
+    std::string dir = "/dev/shm/ol", out = "rows", qtype_name = "q4_K", recipe_path, load_rows, imatrix_file;
     std::vector<char *> args;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -509,6 +510,7 @@ static int main_impl(int argc, char ** argv) {
         else if (a == "--ol-model" && i + 1 < argc) g_models.push_back(argv[++i]);
         else if (a == "--ol-no-quant") quantize = false;
         else if (a == "--ol-no-vanilla") vanilla_ref = false;
+        else if (a == "--ol-imatrix" && i + 1 < argc) imatrix_file = argv[++i];
         else args.push_back(argv[i]);
     }
     const std::map<std::string, ggml_type> types = { {"q2_K", GGML_TYPE_Q2_K}, {"q3_K", GGML_TYPE_Q3_K}, {"q4_K", GGML_TYPE_Q4_K},
@@ -676,6 +678,14 @@ static int main_impl(int argc, char ** argv) {
             return 1;
         }
         optiq_set_arch(A);
+        if (quantize && !imatrix_file.empty()) {
+            // the importance matrix of the calibration text, from llama-imatrix on the same text and chunks: the start of the
+            // search of every K-quant is then the stock quantizer's own start of the tensor
+            static common_imatrix imatrix;
+            if (!common_imatrix_load(imatrix_file, imatrix)) throw std::runtime_error("cannot load the importance matrix: " + imatrix_file);
+            LOG_INF("OptiQ: importance matrix of %d chunks, %zu tensors: the search starts from the stock quantization\n", imatrix.chunk_count, imatrix.entries.size());
+            optiq_set_imatrix(&imatrix);
+        }
     }
 
     std::vector<recipe_entry> done_tensors;                     // what OptiQ quantized, for the recipe it writes

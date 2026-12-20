@@ -89,6 +89,12 @@ int g_seq_len = 0;
 int g_block_size = 0;
 int g_device = 0;
 
+// the importance matrix of the calibration text (llama-imatrix on the same Pansophia file and the same chunks): the start
+// of the search of a K-quant is the quantization with it, as the stock quantizer would make it, where the matrix has the
+// tensor (a tensor it does not have starts from the diagonal of E a^2 of its own inputs)
+static const common_imatrix * g_imatrix = nullptr;
+void optiq_set_imatrix(const void * imatrix) { g_imatrix = static_cast<const common_imatrix *>(imatrix); }
+
 static const optiq_arch * g_arch = nullptr;     // the architecture of the model: its stages and graph nodes
 
 void optiq_set_arch(const optiq_arch * a) { g_arch = a; }
@@ -887,14 +893,51 @@ struct starts_t {
 // in_sum2 over the count of the expert (all ones when the expert was never routed), `width` the columns of the model tensor,
 // zero on the padded channels up to n (their weights and inputs are zero). Empty when the imatrix does not have the tensor
 // in that shape; that is said once per tensor, and the start falls back to E a^2 of its own inputs
-// The plain and importance-weighted starts. Use the second moments of the captured inputs.
-static starts_t make_starts(const float * x, int64_t R, int n, inputs & in,
+static std::vector<float> imatrix_columns(const std::string & name, int64_t expert, int64_t width, int n) {
+    std::vector<float> v;
+    if (!g_imatrix || width <= 0 || width > n || expert < 0) return v;
+    const char * why = nullptr;
+    const auto it = g_imatrix->entries.find(name);
+    if (it == g_imatrix->entries.end()) why = "not in the importance matrix";
+    else {
+        const auto & e = it->second;
+        const size_t base = size_t(expert) * size_t(width);
+        const size_t slices = e.sums.size() / size_t(width);
+        if (e.sums.empty() || e.sums.size() % size_t(width) || base + size_t(width) > e.sums.size()) why = "importance matrix rows of another shape";
+        else if (e.counts.empty() || (!g_imatrix->is_legacy && e.counts.size() != slices)) why = "importance matrix counts of another shape";
+        else {
+            const int64_t count = g_imatrix->is_legacy ? e.counts[0] : e.counts[size_t(expert)];
+            v.assign((size_t) n, 0.0f);
+            for (int64_t i = 0; i < width; ++i) {
+                const float s = e.sums[base + size_t(i)];
+                v[(size_t) i] = count > 0 ? s / float(count) : (g_imatrix->is_legacy ? s : 1.0f);
+            }
+        }
+    }
+    if (why) {
+        static std::mutex mu;
+        static std::set<std::string> said;
+        std::lock_guard<std::mutex> lk(mu);
+        if (said.insert(name).second) fprintf(stderr, "%s: %s, the start uses E a^2 of its inputs\n", name.c_str(), why);
+    }
+    return v;
+}
+
+// the two starts of the search: the plain quantization, and the quantization with an importance matrix. With the imatrix of
+// the calibration text loaded (--ol-imatrix) the second is the stock quantizer's own start of this tensor (in_sum2 / counts
+// of the tensor, the slice of expert `expert` of a 3D weight; `width` its columns before the padding to n); without it, the
+// diagonal of E a^2 of the inputs
+static starts_t make_starts(const std::string & name, int64_t expert, int64_t width, const float * x, int64_t R, int n, inputs & in,
                             const uint8_t * plain, int qt) {
     starts_t st;
     st.plain = plain;
     if (in.T <= 0) return st;
-    if (in.m2.empty()) in.m2 = in.A16 ? diag_m2(nullptr, in.T, n, nullptr, in.A16->data()) : diag_m2(in.A->data(), in.T, n);
-    quantize_rows(x, R, n, in.m2.data(), st.s_mse, qt);
+    const std::vector<float> imat = imatrix_columns(name, expert, width, n);
+    if (!imat.empty()) quantize_rows(x, R, n, imat.data(), st.s_mse, qt);
+    else {
+        if (in.m2.empty()) in.m2 = in.A16 ? diag_m2(nullptr, in.T, n, nullptr, in.A16->data()) : diag_m2(in.A->data(), in.T, n);
+        quantize_rows(x, R, n, in.m2.data(), st.s_mse, qt);
+    }
     return st;
 }
 
@@ -1072,7 +1115,7 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         inp->S = (inp->Ad || D.exit_drift) ? make_drift(D, it.w.name, it.w.ne1, inp->T) : nullptr;
         starts_t st;
         if (it.pw->current) st.plain = it.pw->plain_rows().data();
-        else st = make_starts(it.w.data.data(), it.w.ne1, n, *inp, it.pw->plain_rows().data(), it.qt);
+        else st = make_starts(it.w.name, 0, it.w.ne0_orig, it.w.data.data(), it.w.ne1, n, *inp, it.pw->plain_rows().data(), it.qt);
         result res;
         double secs;
         if (!run_split(it.w.data.data(), it.w.ne1, n, *inp, st, res, secs, devs, it.qt)) { fprintf(stderr, "engine failed on %s\n", it.w.name.c_str()); return 1; }
@@ -1175,7 +1218,7 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
                     starts_t st;
                     const auto * plain = it.pw->plain_rows().data() + (size_t) e * rbytes;
                     if (it.pw->current) st.plain = plain;
-                    else st = make_starts(x, R, n, *inp, plain, it.qt);
+                    else st = make_starts(it.w.name, e, it.w.ne0_orig, x, R, n, *inp, plain, it.qt);
                     ph_starts += us(ts0, std::chrono::steady_clock::now());
                     const auto te0 = std::chrono::steady_clock::now();
                     result res;
@@ -2011,7 +2054,11 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
                 const size_t bytes = (size_t) Rs * ggml_row_size((ggml_type) qm(m), n);
                 if (!D.exit_drift && !ready[m]) {
                     optiq_buffer<uint8_t> initial;
+                    // with the imatrix of the calibration text, the stock quantizer's start of the member (its slice of in_sum2)
+                    const std::vector<float> imat = mb.T == 0 ? std::vector<float>()
+                        : imatrix_columns(m < E ? wd.name : ws.name, m < E ? m : 0, m < E ? wd.ne0_orig : ws.ne0_orig, n);
                     if (mb.T == 0) quantize_rows(mb.x, Rs, n, nullptr, initial, qm(m));
+                    else if (!imat.empty()) quantize_rows(mb.x, Rs, n, imat.data(), initial, qm(m));
                     else {
                         auto & mm = moments[m];
                         std::call_once(mm.once, [&] { mm.values = diag_m2(mb.A, mb.T, n, mb.input_source(), mb.A16); });

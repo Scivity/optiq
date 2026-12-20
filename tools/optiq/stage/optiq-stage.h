@@ -194,6 +194,8 @@ void optiq_prefetch_clear();
 
 // the architecture the stages belong to (the layer driver takes it from the loaded model, optiq-stage from the gguf)
 void optiq_set_arch(const optiq_arch * a);
+// the importance matrix of the calibration text (a common_imatrix, loaded by the driver): the start of the search of a K-quant
+void optiq_set_imatrix(const void * imatrix);
 #include <set>
 void optiq_set_present(const std::set<std::string> * have);
 const optiq_arch * optiq_arch_of_file(const std::string & path);
